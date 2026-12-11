@@ -819,3 +819,14 @@ different machines, not a delta.
   `<url|label>` link line and the `*What to do:*` bold line. Check each on the
   first real message. ✅ **On the box since 2026-12-11** — the record has one
   home, `docs/deploy/nas.md` §10, *Run 2026-12-11*.
+- **Admin console connections, since CG-93 (2026-12-11, owner decisions).** The
+  console's home is an inventory of app connections, with a guided *Connect a
+  room* flow; the CG-92 grant matrix moves under Advanced. New endpoints under
+  `/admin/api/`: `rooms`, `test`, `verify`, `connect`, `disconnect`. Design,
+  decisions and the flow have ONE home:
+  `docs/superpowers/specs/2026-12-11-admin-connections-design.md`. ⚠
+  **`ChatApiAdapter.list_spaces` and `get_space` are LIVE-UNVERIFIED** — never
+  run against Google; the first FamilyWorkspace connection is their first live
+  round trip. No hard rule changed and no ledger flag moved. Merged is not in
+  effect: the box rollout is an operator action (`docs/deploy/nas.md` §6, the
+  CG-90 subsection), and it is **not on the box yet**.
