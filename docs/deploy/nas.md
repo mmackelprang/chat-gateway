@@ -1664,6 +1664,42 @@ chat-gateway:local`, then `app.update` with `/tmp/cg-compose-pre-20261016.json`
 since written one, and the key-mode login returns because the `.env` key is
 still there.
 
+### Run 2026-12-11 — CG-87, notify presentation
+
+An upgrade with no compose change, so a plain `app.redeploy`.
+
+| Step | Result |
+|---|---|
+| preflight | `app.query` → `RUNNING`; `/healthz` `ok`, `reasons: []`; running image `9fdb0aac…` (created 2026-11-20, container started 2026-12-10T22:34Z, `RestartCount: 0`); source on box `d9cd43d`. ⚠ **That image and start are not recorded in this section**: #86's deploy happened without a §10 entry. What it ran is known only from what the box reported. |
+| field-presence baseline | `/openapi.json` `Notification` properties: **no `route`, no `link`** |
+| source `d9cd43d` → **`f1f4c6b`** | `sudo git fetch` + `sudo git checkout`. Plain `git` refuses the tree (*dubious ownership*), which is why every git step here is `sudo` |
+| rollback point | **`chat-gateway:rollback-20261211`** = `9fdb0aac…`, tagged **by image id** before the build and read back from the image list |
+| `docker build -t chat-gateway:local .` | **`sha256:b21ce81fc3b0f70fa1a048d962ad48234ca9c81a91d87a538c1b8293e4cabd3f`** |
+| image probed, `--network none` | box registry (`:ro`) loads: 6 apps, `inbound_defaulted: []`; a **copy** of `state/heartbeats.json` loads: 8 checks; `Notification` has `route` and `link` |
+| `sudo midclt call -j app.redeploy chat-gateway` | **Redeployment completed**; port `<LAN-IP>:8085:8085` and mounts unchanged |
+| container after | `running`, `RestartCount: 0`, `StartedAt 2026-12-11T14:56:09Z`, image `b21ce81f…` |
+
+**Verified on the box:** `/healthz` `ok`, `reasons: []` about a minute after
+boot. The only log line matching `error|traceback|warning` is CG-91's expected
+open-mode admin warning. **`/openapi.json` now lists `route` and `link`**,
+which is the field-presence proof of the new image (fourth time this technique
+was used).
+
+**What this run did NOT do:** sent no message, so ⚠ **the four new renderings
+are still unseen in real Chat** (the headerless card, the card `buttonList`
+link, and on `info` the `<url|label>` line and the `*What to do:*` line). No
+registry or compose change; `capture.sh` not re-run. No ⚠ ledger flag moved. The
+restart spent the uptime since 2026-12-10.
+
+⚠ **ssh transport note:** a long `docker build` or `midclt -j` holds the
+interactive ssh-mcp shell, and commands sent meanwhile are echoed, not run.
+Watch from a second session.
+
+**Rollback, if needed:** `sudo docker tag chat-gateway:rollback-20261211
+chat-gateway:local`, then `sudo midclt call -j app.redeploy chat-gateway`. Apps
+sending `route` or `link` would then have those fields ignored, not refused, and
+a `route: alert` all-clear would land in the `info` space.
+
 ---
 
 ## §11 · Observation — the CG-59 soak

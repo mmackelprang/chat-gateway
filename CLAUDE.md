@@ -817,4 +817,5 @@ different machines, not a delta.
   flag moved. **Four new renderings have not been seen in real Chat yet**: the
   headerless card, the card's `buttonList` link, and on `info` the
   `<url|label>` link line and the `*What to do:*` bold line. Check each on the
-  first real message after the box is rebuilt. Merged is not in effect until then.
+  first real message. ✅ **On the box since 2026-12-11** — the record has one
+  home, `docs/deploy/nas.md` §10, *Run 2026-12-11*.
