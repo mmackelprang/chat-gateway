@@ -538,12 +538,19 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
                 raise refuse(422, f"routes key{shown} is not one of {', '.join(allowed_keys)}")
             ref(value, f"routes.{key}")
 
-    def guard_inbound(old: App | None, body: AppFields, app_id: str) -> list[str]:
+    def guard_inbound(old: App | None, body: AppFields, app_id: str,
+                      spaces: dict[str, str] | None = None) -> list[str]:
         """Raises StoreError — it runs INSIDE `mutate`, under the store lock,
         where `registry.current` agrees with the file being edited (fix round
         I3.3; closes M1, the guard evaluated against a snapshot that could be
-        swapped before the write landed)."""
-        reasons = widening(old, body, _shape(registry.current)[1])
+        swapped before the write landed).
+
+        `spaces` overrides the live identity -> space map, for a write that
+        creates the identity it grants (CG-93 `/connect`): the live map does
+        not hold it yet, so without the override its space could not count as
+        "identity spaces added"."""
+        reasons = widening(old, body, spaces if spaces is not None
+                           else _shape(registry.current)[1])
         if not reasons:
             return []
         if old is not None and old.inbound_locked:

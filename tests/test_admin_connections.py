@@ -306,3 +306,267 @@ def test_put_app_without_checks_is_not_asked(gw):
     body = {"identities": ["i1", "ia"], "routes": {}, "allow_inbound": False}
     r = client.put("/admin/api/apps/a1", headers=AUTH, json=body)
     assert r.status_code == 200, r.text
+
+
+# -- connect (Task 4) ----------------------------------------------------------
+HOOK = ("https://chat.googleapis.com/v1/spaces/HOOKSP/messages"
+        "?key=KEYSECRET123&token=TOKSECRET456")
+LOCKED_HOOK = ("https://chat.googleapis.com/v1/spaces/LOCKED/messages"
+               "?key=KEYSECRET789&token=TOKSECRET000")
+ALL_SEV = ["default", "alert", "warning", "info"]
+
+
+@pytest.fixture(autouse=True)
+def _clean_minted_env():
+    """`ManagedSecrets.apply` writes os.environ directly; a key minted by one
+    test must not make `claim_env_name` refuse the next."""
+    def clean():
+        for k in list(os.environ):
+            if k.startswith(("CHAT_GATEWAY_API_KEY__", "GOOGLE_CHAT_WEBHOOK_URL__")):
+                os.environ.pop(k)
+    clean()
+    yield
+    clean()
+
+
+def _reg(tmp_path):
+    return load_registry(tmp_path / "registry.yaml")
+
+
+def _managed(tmp_path) -> str:
+    p = tmp_path / "state" / "managed.env"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+def _connect(client, **body):
+    return client.post("/admin/api/connect", headers=AUTH, json=body)
+
+
+def _make_a1_inbound(client):
+    r = client.put("/admin/api/apps/a1", headers=AUTH,
+                   json={"identities": ["i1", "ia"], "routes": {"default": "i1"},
+                         "allow_inbound": True, "confirm_app_id": "a1"})
+    assert r.status_code == 200, r.text
+
+
+def test_connect_new_app_chat_sender(tmp_path, monkeypatch):
+    client, _, _, audit_path = _build(tmp_path, monkeypatch)
+    r = _connect(client, app_id="newapp", new_app=True, sender="app", space="spaces/NEW1",
+                 severities=ALL_SEV)
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert out["app_id"] == "newapp"
+    assert out["identity"] == "newapp-new-room"
+    assert out["space"] == "spaces/NEW1"
+    assert out["key_env"] == "CHAT_GATEWAY_API_KEY__NEWAPP"
+    assert out["key"].startswith("cgk_")
+    assert out["shadows_env_file"] is False
+    key = out["key"]
+
+    reg = _reg(tmp_path)
+    ident = reg.identities["newapp-new-room"]
+    assert (ident.mode, ident.space, ident.display) == ("app", "spaces/NEW1", "newapp · New Room")
+    app = reg.apps["newapp"]
+    assert app.identities == ["newapp-new-room"]
+    assert app.routes == {s: "newapp-new-room" for s in ALL_SEV}
+    assert app.allow_inbound is False
+    assert "newapp" not in reg.inbound_defaulted  # written explicitly (hard rule #7)
+    assert os.environ["CHAT_GATEWAY_API_KEY__NEWAPP"] == key
+    assert key in _managed(tmp_path)
+
+    # The key is returned once: never in state, never in the audit.
+    assert key not in client.get("/admin/api/state", headers=AUTH).text
+    audit = audit_path.read_text(encoding="utf-8")
+    assert '"connection_created"' in audit and key not in audit
+
+
+def test_connect_existing_app_webhook_sender(tmp_path, monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+    client, _, _, audit_path = _build(tmp_path, monkeypatch)
+    r = _connect(client, app_id="a1", sender="webhook", webhook_url=HOOK, display="A1 hooks",
+                 avatar="", severities=["alert"])
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert out == {"app_id": "a1", "identity": "a1-hooksp", "space": "spaces/HOOKSP"}
+    for text in (r.text, audit_path.read_text(encoding="utf-8"), caplog.text):
+        assert "KEYSECRET123" not in text and "TOKSECRET456" not in text
+
+    reg = _reg(tmp_path)
+    ident = reg.identities["a1-hooksp"]
+    assert (ident.mode, ident.space, ident.display) == ("webhook", "spaces/HOOKSP", "A1 hooks")
+    assert ident.webhook_url_env == "GOOGLE_CHAT_WEBHOOK_URL__A1_HOOKSP"
+    assert reg.apps["a1"].identities == ["i1", "ia", "a1-hooksp"]
+    assert reg.apps["a1"].routes == {"default": "i1", "alert": "a1-hooksp"}
+    assert reg.apps["a1"].allow_inbound is False
+    assert HOOK in _managed(tmp_path)
+    assert os.environ["GOOGLE_CHAT_WEBHOOK_URL__A1_HOOKSP"] == HOOK
+
+
+def test_connect_already_connected_is_409(gw):
+    client, *_ = gw
+    r = _connect(client, app_id="a1", sender="app", space="spaces/ROOMA", severities=["alert"])
+    assert r.status_code == 409, r.text
+    assert r.json()["category"] == "refused: already connected"
+    hook = "https://chat.googleapis.com/v1/spaces/OLD1/messages?key=K9&token=T9"
+    r2 = _connect(client, app_id="a1", sender="webhook", webhook_url=hook, display="d")
+    assert r2.status_code == 409
+    assert r2.json()["category"] == "refused: already connected"
+    assert "K9" not in r2.text
+
+
+def test_two_apps_same_room_get_separate_identities(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    r1 = _connect(client, app_id="first", new_app=True, sender="app", space="spaces/NEW1",
+                  severities=["default"])
+    r2 = _connect(client, app_id="second", new_app=True, sender="app", space="spaces/NEW1",
+                  severities=["default"])
+    r3 = _connect(client, app_id="a1", sender="app", space="spaces/NEW1", severities=[])
+    assert [r.status_code for r in (r1, r2, r3)] == [201, 201, 201], (r1.text, r2.text, r3.text)
+    names = [r.json()["identity"] for r in (r1, r2, r3)]
+    assert names == ["first-new-room", "second-new-room", "a1-new-room"]
+    reg = _reg(tmp_path)
+    assert reg.apps["first"].identities == ["first-new-room"]
+    assert reg.apps["second"].identities == ["second-new-room"]
+    assert reg.apps["a1"].identities == ["i1", "ia", "a1-new-room"]
+    assert reg.apps["a1"].routes == {"default": "i1"}  # no severity chosen, none moved
+    assert {reg.identities[n].space for n in names} == {"spaces/NEW1"}
+
+
+def test_connect_room_not_discovered_is_422(gw):
+    client, *_ = gw
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NOTJOINED")
+    assert r.status_code == 422
+    assert r.json()["category"] == "refused: not in room"
+
+
+@pytest.mark.parametrize("space", ["spaces/../x", "spaces/", HOOK])
+def test_connect_bad_space_values_are_422_without_echo(gw, space):
+    client, *_ = gw
+    r = _connect(client, app_id="a1", sender="app", space=space)
+    assert r.status_code == 422
+    assert "space" in r.json()["detail"]
+    assert space not in r.text
+    assert "KEYSECRET123" not in r.text
+
+
+def test_connect_locked_app_is_403(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    r = _connect(client, app_id="locked", sender="app", space="spaces/NEW1")
+    assert r.status_code == 403, r.text
+    assert "registry file edit" in r.json()["detail"]
+    assert (tmp_path / "registry.yaml").read_bytes() == before
+
+
+def test_connect_inbound_app_new_room_is_428_then_200_with_confirm(tmp_path, monkeypatch):
+    client, _, _, audit_path = _build(tmp_path, monkeypatch)
+    _make_a1_inbound(client)
+    body = {"app_id": "a1", "sender": "app", "space": "spaces/NEW1", "severities": ["info"]}
+    r = _connect(client, **body)
+    assert r.status_code == 428, r.text
+    assert r.json()["reasons"] == ["identity spaces added"]
+    assert "a1-new-room" not in _reg(tmp_path).identities
+    r2 = _connect(client, **body, confirm_app_id="a1")
+    assert r2.status_code == 201, r2.text
+    assert _reg(tmp_path).apps["a1"].allow_inbound is True  # unchanged, not reset
+    assert '"inbound_widened"' in audit_path.read_text(encoding="utf-8")
+
+
+def test_connect_new_app_with_inbound_asks_for_confirmation(gw):
+    client, *_ = gw
+    body = {"app_id": "newapp", "new_app": True, "sender": "app", "space": "spaces/NEW1",
+            "allow_inbound": True}
+    r = _connect(client, **body)
+    assert r.status_code == 428
+    assert r.json()["reasons"] == ["allow_inbound"]
+    assert "CHAT_GATEWAY_API_KEY__NEWAPP" not in os.environ
+    assert _connect(client, **body, confirm_app_id="newapp").status_code == 201
+
+
+def test_connect_into_locked_space_for_inbound_app_is_403(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    _make_a1_inbound(client)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    r = _connect(client, app_id="a1", sender="webhook", webhook_url=LOCKED_HOOK, display="d",
+                 confirm_app_id="a1")
+    assert r.status_code == 403, r.text
+    assert "inbound_locked app 'locked'" in r.json()["detail"]
+    assert "KEYSECRET789" not in r.text
+    assert (tmp_path / "registry.yaml").read_bytes() == before
+    assert "GOOGLE_CHAT_WEBHOOK_URL__A1_LOCKED" not in os.environ
+
+
+def test_connect_moves_routes(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    r = client.put("/admin/api/apps/a1", headers=AUTH,
+                   json={"identities": ["i1", "ia"], "allow_inbound": False,
+                         "routes": {"default": "i1", "alert": "i1", "info": "ia"}})
+    assert r.status_code == 200, r.text
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NEW1", severities=["alert"])
+    assert r.status_code == 201, r.text
+    assert _reg(tmp_path).apps["a1"].routes == {"default": "i1", "alert": "a1-new-room",
+                                                 "info": "ia"}
+
+
+def test_connect_is_atomic(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    reg_path = tmp_path / "registry.yaml"
+    before, managed_before = reg_path.read_bytes(), _managed(tmp_path)
+    ran = []
+
+    def boom(self):
+        ran.append(True)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(RegistryStore, "_backup", boom)
+    r = _connect(client, app_id="newapp", new_app=True, sender="webhook", webhook_url=HOOK,
+                 display="New hooks", severities=ALL_SEV)
+    assert r.status_code == 500, r.text
+    assert ran == [True]  # the failure came after mutate, at the write
+    assert "KEYSECRET123" not in r.text
+    assert reg_path.read_bytes() == before
+    assert _managed(tmp_path) == managed_before
+    assert "CHAT_GATEWAY_API_KEY__NEWAPP" not in os.environ
+    assert "GOOGLE_CHAT_WEBHOOK_URL__NEWAPP_HOOKSP" not in os.environ
+    assert "newapp" not in client.get("/admin/api/state", headers=AUTH).json()["apps"]
+
+
+def test_connect_request_checks(gw):
+    client, *_ = gw
+    cases = [
+        ({"app_id": "Bad_Id", "sender": "app", "space": "spaces/NEW1"}, 422, None),
+        ({"app_id": "a1", "new_app": True, "sender": "app", "space": "spaces/NEW1"}, 409,
+         "refused: already exists"),
+        ({"app_id": "ghost", "sender": "app", "space": "spaces/NEW1"}, 404, None),
+        ({"app_id": "a1", "sender": "carrier-pigeon", "space": "spaces/NEW1"}, 422, None),
+        ({"app_id": "a1", "sender": "app", "space": "spaces/NEW1", "severities": ["urgent"]},
+         422, None),
+        ({"app_id": "a1", "sender": "webhook", "webhook_url": HOOK}, 422, None),
+        ({"app_id": "a1", "sender": "webhook", "display": "d",
+          "webhook_url": "https://evil.example/x?key=KEYSECRET123"}, 422, None),
+    ]
+    for body, status, category in cases:
+        r = _connect(client, **body)
+        assert r.status_code == status, (body, r.text)
+        if category:
+            assert r.json()["category"] == category
+        assert "KEYSECRET123" not in r.text
+
+
+def test_connect_chat_sender_needs_the_app_adapter(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, with_app=False)
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NEW1")
+    assert r.status_code == 503
+    assert r.json()["category"] == "refused: no chat app"
+    # The webhook path still works without the service account.
+    r2 = _connect(client, app_id="a1", sender="webhook", webhook_url=HOOK, display="d")
+    assert r2.status_code == 201, r2.text
+
+
+def test_connect_discovery_failure_is_503(gw):
+    client, chat, *_ = gw
+    chat.fail_with = ChatApiError("Chat API list_spaces failed: HTTP 500 Internal Server Error")
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NEW1")
+    assert r.status_code == 503
+    assert r.json()["category"] == "refused: discovery failed"
+    assert "HTTP 500" in r.json()["detail"]

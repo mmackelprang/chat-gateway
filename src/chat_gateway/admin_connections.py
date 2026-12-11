@@ -4,7 +4,8 @@ docs/superpowers/specs/2026-12-11-admin-connections-design.md §5).
 Registered onto the admin router by `build_admin_router`, which hands over its
 wiring and closures as one `_Ctx`, so every guard here is the router's own.
 `/rooms` and `/verify` are reads; `/test` sends one gateway-authored message
-and records it. Google calls stay in `adapters/` (hard rule #3); a failure is
+and records it; `/connect` is one atomic registry write (spec §5.1,
+C4). Google calls stay in `adapters/` (hard rule #3); a failure is
 named with `describe_exception`, never `str()` of a foreign exception (hard
 rule #2).
 """
@@ -14,14 +15,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from ruamel.yaml.comments import CommentedMap
 
-from .admin import ID_RE, AdminRefusal, _Ctx, rooms_for
-from .connections import SPACE_RE, console_test_text
+from .admin import (ID_RE, KEY_PREFIX, RULE_6, WEBHOOK_PREFIX, AdminRefusal, AppFields, _Ctx,
+                    _Guarded, _node, _section, env_name, parse_webhook_space, rooms_for)
+from .auth import mint_key
+from .connections import SPACE_RE, console_test_text, identity_name_for, room_slug
 from .envelope import OutboundMessage
 from .errors import describe_exception
-from .registry import RegistryError
-from .registry_store import category_for
+from .registry import SEVERITIES, RegistryError
+from .registry_store import StoreError, category_for
 
 NO_SERVICE_ACCOUNT = ("the gateway has no service account (GOOGLE_APPLICATION_CREDENTIALS "
                       "is not set), so it cannot act as the Chat Gateway app — the webhook "
@@ -41,6 +45,27 @@ class SendTestIn(BaseModel):
 
 class VerifyIn(BaseModel):
     identity: str = ""
+
+
+# ⚠ Hard rule #2: every field that can carry a webhook URL defaults, so a
+# missing one never reaches pydantic's 422, which echoes the whole body.
+class ConnectIn(_Guarded):
+    app_id: str = ""
+    new_app: bool = False
+    sender: str = ""            # "app" | "webhook"
+    space: str = ""             # spaces/<id>, for sender "app"
+    webhook_url: str = ""       # for sender "webhook"; the room is derived from it
+    display: str = ""           # webhook only
+    avatar: str = ""            # webhook only; "" = none
+    severities: list[str] = Field(default_factory=list)
+    # Reply settings. For an existing app `None` = unchanged; a new app writes
+    # `allow_inbound` explicitly, `False` unless given (hard rules #6, #7).
+    allow_inbound: bool | None = None
+    callback_url: str | None = None
+    allowed_users: list[str] | None = None
+    unreachable_message: str | None = None
+    confirm_app_id: str = ""
+    confirm_stranded_alerts: bool = False
 
 
 def register(router: APIRouter, ctx: _Ctx) -> None:
@@ -129,3 +154,160 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
         name = found.get("display_name", "")
         ctx.discovery.mark(ident.space, True, name)
         return {"in_room": True, "display_name": name}
+
+    @router.post("/api/connect", status_code=201)
+    def connect(body: ConnectIn, client: str = Depends(ctx.require_admin)):
+        """One atomic connection write (spec §5.1, C4): the identity, the grant,
+        the routes and, for a new app, the app and its key, in ONE `run()`."""
+        app_id = body.app_id
+        ctx.check_id(app_id, "app")
+        if body.new_app:
+            if app_id in registry.apps:
+                raise ctx.refuse(409, f"app {app_id!r} already exists", "refused: already exists")
+        elif app_id not in registry.apps:
+            raise HTTPException(404, f"unknown app {app_id!r}")
+        if body.sender not in ("app", "webhook"):
+            raise ctx.refuse(422, "sender must be 'app' or 'webhook'")
+        allowed = ["default", *SEVERITIES]
+        for sev in body.severities:
+            if sev not in allowed:
+                raise ctx.refuse(422, f"severity{_shown(sev)} is not one of {', '.join(allowed)}")
+
+        avatar = None
+        if body.sender == "app":
+            if "app" not in ctx.adapters or not ctx.discovery.available:
+                raise ctx.refuse(503, NO_SERVICE_ACCOUNT, "refused: no chat app")
+            # Names the field, never the value: it may be a pasted webhook URL.
+            if not SPACE_RE.match(body.space):
+                raise ctx.refuse(422, "field 'space' is not a Chat room id")
+            view = ctx.discovery.get()
+            if not view["ok"]:
+                raise ctx.refuse(503, "could not list the Chat Gateway app's rooms: "
+                                      f"{view['error']}", "refused: discovery failed")
+            found = {r["space"]: r.get("display_name", "") for r in view["rooms"]}
+            if body.space not in found:
+                raise ctx.refuse(422, f"the Chat Gateway app is not a member of {body.space} — "
+                                      "add it to the room in Google Chat, then refresh",
+                                 "refused: not in room")
+            space, room_name = body.space, found[body.space]
+        else:
+            if not body.display.strip():
+                raise ctx.refuse(422, "display is required for a webhook sender")
+            try:
+                space = parse_webhook_space(body.webhook_url)
+            except ValueError as exc:  # its message never includes the URL
+                raise ctx.refuse(422, str(exc)) from exc
+            room_name = ctx.discovery.names().get(space, "")
+            avatar = ctx.check_avatar(body.avatar) if body.avatar else None
+
+        def held_in_room(reg) -> list[str]:
+            app = reg.apps.get(app_id)
+            return [n for n in (app.identities if app else [])
+                    if (i := reg.identities.get(n)) is not None and i.space == space]
+
+        def connected_message(held: list[str]) -> str:
+            return (f"app {app_id!r} already has a sender in {space} ({', '.join(held)}) — "
+                    "edit that room instead")
+
+        def locked_message() -> str:
+            return (f"app {app_id!r} is inbound_locked: changing its identities is a registry "
+                    "file edit, not a console action. " + RULE_6)
+
+        live_app = registry.apps.get(app_id)
+        if live_app is not None and live_app.inbound_locked:
+            raise ctx.refuse(403, locked_message())
+        if held := held_in_room(registry.current):
+            raise ctx.refuse(409, connected_message(held), "refused: already connected")
+
+        ident_name = identity_name_for(app_id, room_slug(room_name, space),
+                                       set(registry.identities))
+        secret_changes: dict[str, str] = {}
+        key_env = key = url_env = None
+        if body.new_app:
+            key_env = env_name(KEY_PREFIX, app_id)
+            ctx.managed_name(key_env)
+            key = mint_key()
+            secret_changes[key_env] = key
+        if body.sender == "webhook":
+            url_env = env_name(WEBHOOK_PREFIX, ident_name)
+            ctx.managed_name(url_env)
+            secret_changes[url_env] = body.webhook_url.strip()
+        fields: list[str] = []
+        widened: list[str] = []
+
+        def mutate(tree):
+            apps = _section(tree, "apps")
+            identities = _section(tree, "identities")
+            # Re-checked under the lock: the holder and the file can disagree.
+            reg = registry.current
+            live = reg.apps.get(app_id)
+            if body.new_app:
+                if app_id in apps:
+                    raise StoreError(409, f"app {app_id!r} already exists",
+                                     "refused: already exists")
+                ctx.claim_env_name(key_env)
+                target = CommentedMap()
+            else:
+                target = _node(tree, "apps", app_id, "app")
+                if live is None:
+                    raise StoreError(404, f"unknown app {app_id!r}")
+                if live.inbound_locked:
+                    raise StoreError(403, locked_message())
+            if held := held_in_room(reg):
+                raise StoreError(409, connected_message(held), "refused: already connected")
+            if ident_name in identities:
+                raise StoreError(409, f"identity {ident_name!r} was created since this "
+                                      "request was checked — try again")
+            if url_env:
+                ctx.claim_env_name(url_env)
+
+            merged = AppFields(
+                identities=[*(live.identities if live else []), ident_name],
+                routes={**(live.routes if live else {}),
+                        **{sev: ident_name for sev in body.severities}},
+                allow_inbound=(body.allow_inbound if body.allow_inbound is not None
+                               else bool(live and live.allow_inbound)),
+                callback_url=body.callback_url,
+                allowed_users=(body.allowed_users if body.allowed_users is not None
+                               else (live.allowed_users if live else [])),
+                unreachable_message=body.unreachable_message,
+                confirm_app_id=body.confirm_app_id,
+                confirm_stranded_alerts=body.confirm_stranded_alerts)
+            after_apps, after_spaces = ctx.after_app(app_id, merged)
+            after_spaces[ident_name] = space  # the identity this write creates
+            widened.extend(ctx.guard_inbound(live, merged, app_id, spaces=after_spaces))
+            ctx.guard_locked_spaces((after_apps, after_spaces), {app_id})
+            ctx.guard_stranded(app_id, live.routes if live else {}, merged.routes,
+                               merged.confirm_stranded_alerts)
+
+            ident = CommentedMap()
+            if body.sender == "app":
+                ident["display"] = f"{app_id} · {room_name or space}"
+                ident["channel"] = "google_chat"
+                ident["mode"] = "app"
+                ident["space"] = space
+            else:  # as `create_identity` writes it
+                ident["display"] = body.display
+                if avatar:
+                    ident["avatar"] = avatar
+                ident["channel"] = "google_chat"
+                ident["mode"] = "webhook"
+                ident["webhook_url_env"] = url_env
+                ident["space"] = space
+            identities[ident_name] = ident
+            fields.extend(ctx.app_map(target, merged, key_env))
+            if body.new_app:
+                apps[app_id] = target
+
+        ctx.run(mutate, secret_changes or None, sha=body.registry_sha256)
+        # Names only, never values (hard rule #2).
+        ctx.audit.record("connection_created", app_id,
+                         ["identity", *(["webhook_url_env"] if url_env else []),
+                          *(["key_env"] if key_env else []), *fields], client=client)
+        if widened:
+            ctx.audit.record("inbound_widened", app_id, widened, client=client)
+        out = {"app_id": app_id, "identity": ident_name, "space": space}
+        if body.new_app:
+            out.update({"key": key, "key_env": key_env,
+                        "shadows_env_file": key_env in ctx.secrets.hand_env_names})
+        return out

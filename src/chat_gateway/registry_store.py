@@ -72,6 +72,7 @@ CATEGORIES: tuple[str, ...] = (
     "confirm: stranded alerts",
     "refused: identity not held",
     "refused: bad space",
+    "refused: discovery failed",
 )
 
 
