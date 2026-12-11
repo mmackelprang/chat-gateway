@@ -39,7 +39,8 @@ time (`auth.py:22-38`). Failures: `401` `{"detail": "missing bearer token"}` /
 
 ### `POST /v1/notify` → **202**
 
-Request (`notifications.py:35-52`):
+Request (`notifications.Notification`; symbol names rather than line numbers,
+which went stale here twice):
 
 | Field | Type | Req? | Limit | Notes |
 |---|---|---|---|---|
@@ -48,7 +49,7 @@ Request (`notifications.py:35-52`):
 | `route` | str | no | `alert` \| `warning` \| `info` | **since CG-87.** Which of your routes (spaces) delivers it; defaults to `severity`. `severity` still picks the rendering. Anything else → **422**. See §3 |
 | `body` | str | no | ≤ 4000 | markdown. On `info` only, `len(title) + len(body)` plus the action and link lines must also be ≤ **3989** — a **422** naming the limit; **see §11** |
 | `action` | str | no | ≤ 200 | the "what to do" line. A bold card line on `alert`/`warning`; **since CG-87** a closing `*What to do:* …` line on `info` |
-| `link` | object | no | `url` http/https ≤ 2000, `label` 1–60 | **since CG-87.** A button on cards, a `<url\|label>` line on `info`. `url` may not contain whitespace or `\| < >`; `label` may not contain a newline or `\| < >` → **422** |
+| `link` | object | no | `url` http/https ≤ 2000, `label` 1–60 | **since CG-87.** A button on cards, a `<url\|label>` line on `info`. `url` may not contain whitespace or `\| < >`; `label` may not contain a newline or `\| < >`, nor be only whitespace; neither may contain control or invisible format characters → **422** |
 | `dedupe_key` | str | no | ≤ 128 | see §5 |
 | `thread_key` | str | no | ≤ 128 | same key → same Chat thread |
 | `timestamp` | datetime | no | — | **rendered only on `alert`/`warning`**, as `11 Dec 2026 13:45 UTC` (converted to UTC; naive = UTC). Chat already stamps every post, so most senders leave it out |
@@ -159,13 +160,17 @@ optional `route` field. The table is then read with `route` in place of
 "thread_key": "<the alert's thread_key>"}` posts a plain reply into the alert's
 own thread in `aitrader-alerts`, without the alert's card. `route` can only name
 one of your own routes, so it reaches no space the registry did not already
-grant you.
+grant you; naming one you lack is the same **503** as a missing severity route.
+
+⚠ **Dedupe ignores `route` and `severity` (§5).** Give an all-clear its own
+`dedupe_key`, or none. If it shares the alert's key inside the window, it is
+collapsed into the alert and never posted.
 
 ---
 
 ## 4. Rendering — what actually lands in the space
 
-One function, `notifications.py:55-78`. Emoji are the only "loudness" mechanism —
+One function, `notifications.render`. Emoji are the only "loudness" mechanism —
 there is no colour field on a Chat card, so `SEVERITY_EMOJI` is it:
 `{"alert": "⚠️🔴", "warning": "🟠", "info": "ℹ️"}`.
 
@@ -210,7 +215,7 @@ lines together.
 
 ## 5. Dedupe — one message per window, count on the *next* one
 
-`Deduper`, `notifications.py:81-108`.
+`notifications.Deduper`.
 
 - **Key** is `(authenticated app id, dedupe_key)`. **Severity, title and
   `thread_key` are not part of it** — two different alerts sharing one

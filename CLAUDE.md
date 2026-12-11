@@ -814,5 +814,7 @@ different machines, not a delta.
   `/v1/notify` gains `route` (space apart from rendering — the public
   `route_severity`) and `link`; `action` renders on `info`. Contract has one
   home: `docs/consumers/aitrader.md` §2–§4. No hard rule changed and no ledger
-  flag moved. The headerless card and the `buttonList` link have not been seen
-  in real Chat yet. Merged is not in effect until the box is rebuilt.
+  flag moved. **Four new renderings have not been seen in real Chat yet**: the
+  headerless card, the card's `buttonList` link, and on `info` the
+  `<url|label>` link line and the `*What to do:*` bold line. Check each on the
+  first real message after the box is rebuilt. Merged is not in effect until then.

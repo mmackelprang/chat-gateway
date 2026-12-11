@@ -565,6 +565,16 @@ def test_info_dedupe_counter_still_yields_with_extra_lines():
     {"url": "https://a.example/", "label": "a<b"},
     {"url": "https://a.example/", "label": "two\nlines"},
     {"url": "https://a.example/", "label": "x" * 61},
+    # Control and format characters (review of CG-87): a synchronous 422, not
+    # a job that walks the retry ladder against Google.
+    {"url": "https://a.example/\x00a", "label": "x"},
+    {"url": "https://a.example/\x7f", "label": "x"},
+    {"url": "https://a.example/​a", "label": "x"},
+    {"url": "\x01https://a.example/", "label": "x"},
+    {"url": "https://a.example/", "label": "a\x00b"},
+    {"url": "https://a.example/", "label": "a b"},
+    {"url": "https://a.example/", "label": "a​b"},
+    {"url": "https://a.example/", "label": "   "},
 ])
 def test_bad_link_is_422(registry, tmp_path, link):
     clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
@@ -596,6 +606,24 @@ def test_route_defaults_to_severity(registry, tmp_path):
     client.post("/v1/notify", headers=AUTH, json={"severity": "info", "title": "x"})
     app.state.dispatcher.process_due()
     assert adapter.sent[0][0] == "aitrader-reports"
+
+
+def test_route_to_a_route_the_app_lacks_is_503(tmp_path, monkeypatch):
+    """`route` reaches only the app's own routes: naming one it does not have is
+    the same 503 a missing severity route gives, never a different space."""
+    monkeypatch.setenv("T_KEY_AITRADER", "cgk_trader")
+    monkeypatch.setenv("T_HOOK_ALERTS", "https://x.example/alerts")
+    monkeypatch.setenv("T_HOOK_REPORTS", "https://x.example/reports")
+    p = tmp_path / "r.yaml"
+    p.write_text(REGISTRY_YAML.replace(
+        "routes: {alert: aitrader-alerts, warning: aitrader-reports, info: aitrader-reports}",
+        "routes: {info: aitrader-reports}"), encoding="utf-8")
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    client, _, adapter = make_client(load_registry(p), clock, tmp_path)
+    r = client.post("/v1/notify", headers=AUTH,
+                    json={"severity": "info", "route": "alert", "title": "x"})
+    assert r.status_code == 503 and "no notify route" in r.json()["detail"]
+    assert adapter.sent == []
 
 
 def test_unknown_route_is_422(registry, tmp_path):

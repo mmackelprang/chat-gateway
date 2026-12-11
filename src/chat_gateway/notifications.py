@@ -34,6 +34,7 @@ from __future__ import annotations
 import datetime as dt
 import threading
 from typing import Callable
+import unicodedata
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -89,6 +90,15 @@ def info_max_combined_length() -> int:
 _LINK_FORBIDDEN = set("|<>")
 
 
+def _invisible(c: str) -> bool:
+    """Control, format, separator-control and unassigned characters (Unicode
+    category C*, plus the line/paragraph separators Zl/Zp). Refused in a link
+    so a bad URL is a synchronous 422 rather than a job that walks the whole
+    retry ladder against Google, and so a label cannot break invisibly."""
+    cat = unicodedata.category(c)
+    return cat.startswith("C") or cat in ("Zl", "Zp")
+
+
 class NotifyLink(BaseModel):
     """One link, rendered per severity: a card button, or `<url|label>` on info.
 
@@ -106,15 +116,19 @@ class NotifyLink(BaseModel):
         parts = urlsplit(v)
         if parts.scheme not in ("http", "https") or not parts.netloc:
             raise ValueError("link.url must be an absolute http or https URL")
-        if any(c.isspace() or c in _LINK_FORBIDDEN for c in v):
-            raise ValueError("link.url must not contain whitespace or any of | < >")
+        if any(c.isspace() or c in _LINK_FORBIDDEN or _invisible(c) for c in v):
+            raise ValueError("link.url must not contain whitespace, control or "
+                             "format characters, or any of | < >")
         return v
 
     @field_validator("label")
     @classmethod
     def _label(cls, v: str) -> str:
-        if any(c in _LINK_FORBIDDEN or c in "\r\n" for c in v):
-            raise ValueError("link.label must not contain a newline or any of | < >")
+        if any(c in _LINK_FORBIDDEN or c in "\r\n" or _invisible(c) for c in v):
+            raise ValueError("link.label must not contain a newline, control or "
+                             "format characters, or any of | < >")
+        if not v.strip():
+            raise ValueError("link.label must not be only whitespace")
         return v
 
 
@@ -218,7 +232,12 @@ def format_timestamp(ts: dt.datetime) -> str:
     is read as UTC, which is what the field always meant.
     """
     utc = ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts.astimezone(dt.timezone.utc)
-    return f"{utc.day} {utc:%b %Y %H:%M} UTC"
+    # Month names spelled here, not `%b`, which follows the process locale.
+    return f"{utc.day} {_MONTHS[utc.month - 1]} {utc:%Y %H:%M} UTC"
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def dedupe_counter(occurrences: int, room: int | None = None) -> str:
