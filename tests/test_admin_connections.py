@@ -27,6 +27,10 @@ TEXT = """identities:
     display: da
     mode: app
     space: spaces/ROOMA
+  ibad:
+    display: db
+    mode: app
+    space: spaces/X/messages
   il:
     display: dl
     webhook_url_env: ADM_WL
@@ -63,6 +67,7 @@ class FakeChatApp:
         self.rooms = [{"space": "spaces/ROOMA", "display_name": "Room A"},
                       {"space": "spaces/NEW1", "display_name": "New Room"}]
         self.fail_with = None
+        self.get_calls = []
 
     def send(self, identity, message):
         if self.fail_with is not None:
@@ -76,6 +81,7 @@ class FakeChatApp:
         return [dict(r) for r in self.rooms]
 
     def get_space(self, space):
+        self.get_calls.append(space)
         if self.fail_with is not None:
             raise self.fail_with
         for r in self.rooms:
@@ -180,6 +186,7 @@ def test_test_refuses_identity_the_app_does_not_hold(gw):
     client, chat, webhook, _ = gw
     r = client.post("/admin/api/test", headers=AUTH, json={"app_id": "a1", "identity": "il"})
     assert r.status_code == 403
+    assert r.json()["category"] == "refused: identity not held"
     assert chat.sent == [] and webhook.sent == []
     # Nothing was consumed: the limiter is checked after identity_for.
     r2 = client.post("/admin/api/test", headers=AUTH, json={"app_id": "a1", "identity": "ia"})
@@ -252,6 +259,16 @@ def test_verify_webhook_identity_refused(gw):
     r = client.post("/admin/api/verify", headers=AUTH, json={"identity": "i1"})
     assert r.status_code == 409
     assert r.json()["category"] == "refused: not a chat-app identity"
+
+
+def test_verify_refuses_a_malformed_space_without_calling_google(gw):
+    client, chat, *_ = gw
+    r = client.post("/admin/api/verify", headers=AUTH, json={"identity": "ibad"})
+    assert r.status_code == 409
+    assert r.json()["category"] == "refused: bad space"
+    assert "ibad" in r.json()["detail"]
+    assert "spaces/X/messages" not in r.json()["detail"]
+    assert chat.get_calls == []
 
 
 def test_verify_without_app_adapter_503(tmp_path, monkeypatch):

@@ -70,6 +70,8 @@ CATEGORIES: tuple[str, ...] = (
     "refused: not a chat-app identity",
     "refused: test too soon",
     "confirm: stranded alerts",
+    "refused: identity not held",
+    "refused: bad space",
 )
 
 

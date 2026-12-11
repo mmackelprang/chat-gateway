@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .admin import ID_RE, AdminRefusal, _Ctx, rooms_for
-from .connections import console_test_text
+from .connections import SPACE_RE, console_test_text
 from .envelope import OutboundMessage
 from .errors import describe_exception
 from .registry import RegistryError
@@ -77,7 +77,8 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
             identity = registry.identity_for(body.app_id, body.identity)
         except RegistryError as exc:
             raise ctx.refuse(403, f"app {body.app_id!r} does not hold identity"
-                                  f"{_shown(body.identity)} (hard rule #4)") from exc
+                                  f"{_shown(body.identity)} (hard rule #4)",
+                             "refused: identity not held") from exc
         if identity.mode == "app":
             adapter = chat_app("send")
         else:
@@ -109,6 +110,12 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
             raise ctx.refuse(409, f"identity {ident.name!r} is a webhook; only a Chat Gateway "
                                   "app identity can be verified",
                              "refused: not a chat-app identity")
+        # `get_space` puts the space into the URL path; the registry only checks
+        # a `mode: app` space is non-empty. Names the identity, never the value.
+        if not SPACE_RE.match(ident.space or ""):
+            raise ctx.refuse(409, f"identity {ident.name!r} has a space that is not of the "
+                                  "form spaces/<id> — fix it in the registry",
+                             "refused: bad space")
         adapter = chat_app("get_space")
         try:
             found = adapter.get_space(ident.space)
