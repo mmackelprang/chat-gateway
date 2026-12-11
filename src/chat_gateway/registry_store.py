@@ -63,6 +63,13 @@ CATEGORIES: tuple[str, ...] = (
     "refused: unpolled inbound",
     "refused: still granted",
     "refused: secret in process env",
+    # CG-93 connections.
+    "refused: already connected",
+    "refused: not in room",
+    "refused: no chat app",
+    "refused: not a chat-app identity",
+    "refused: test too soon",
+    "confirm: stranded alerts",
 )
 
 

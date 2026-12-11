@@ -532,7 +532,8 @@ def create_app(registry: Registry, inbox: Inbox, adapters: dict[str, Any],
         # flag so the reveal panel offers an MCP config only when /mcp exists
         # (CG-90 final review I2b and minor).
         app.include_router(build_admin_router(registry, admin, delivery_log=log,
-                                              inbox=inbox, mcp_enabled=mcp_enabled))
+                                              inbox=inbox, mcp_enabled=mcp_enabled,
+                                              adapters=adapters, heartbeats=checks))
         app.add_exception_handler(RequestValidationError, _admin_safe_validation_handler)
         app.add_exception_handler(AdminRefusal, _admin_refusal_handler)
 
