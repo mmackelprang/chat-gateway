@@ -32,6 +32,8 @@ Summary as of 2026-07-30, against project `chat-gateway-gw`:
     GoogleServiceAccountTokens   verified (minted the token send() used)
     send()                       verified — text + Cards v2, UNTHREADED only
     send_text()                  verified — BOTH branches, in-thread and top-level
+    list_spaces()                ⚠ LIVE-UNVERIFIED (CG-93) — doc-derived, fake transport only
+    get_space()                  ⚠ LIVE-UNVERIFIED (CG-93) — doc-derived, fake transport only
 
 What remains unexercised against Google, in either method: the `thread.threadKey`
 + `messageReplyOption` branch of `send()` (a different field from the
@@ -214,3 +216,66 @@ class ChatApiAdapter:
             raise ChatApiError(f"in-thread reply failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise ChatApiError(f"in-thread reply failed: HTTP {resp.status_code}")
+
+    def list_spaces(self) -> list[dict]:
+        """Every named room (`spaceType == "SPACE"`) the Chat app is a member of.
+
+        ⚠ LIVE-UNVERIFIED (CG-93): written from the `spaces.list` documentation
+        and exercised only against a fake transport; no real Google response
+        has been observed. Scope: app authentication with the existing
+        `chat.bot` scope — with app auth the call returns only spaces the app
+        is in. Follows `nextPageToken` (pageSize=1000). Direct messages are
+        dropped. Failure shape matches `send()`: transport error -> type name,
+        non-200 -> `HTTP <code> <local reason>`, never the body.
+        """
+        out: list[dict] = []
+        page_token: str | None = None
+        while True:
+            params: dict = {"pageSize": 1000}
+            if page_token:
+                params["pageToken"] = page_token
+            try:
+                resp = self._client.get(
+                    f"{CHAT_API}/spaces", params=params,
+                    headers={"Authorization": f"Bearer {self._tokens()}"},
+                )
+            except httpx.HTTPError as exc:
+                raise ChatApiError(f"Chat API list_spaces failed: {type(exc).__name__}") from exc
+            if resp.status_code != 200:
+                reason = httpx.codes.get_reason_phrase(resp.status_code)
+                raise ChatApiError(
+                    f"Chat API list_spaces failed: HTTP {resp.status_code} {reason}".rstrip()
+                )
+            data = resp.json()
+            for sp in data.get("spaces", []):
+                if sp.get("spaceType") == "SPACE":
+                    out.append({"space": sp["name"], "display_name": sp.get("displayName", "")})
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                return out
+
+    def get_space(self, space: str) -> dict | None:
+        """Look one space up; `None` when the app is not in it (403 or 404).
+
+        ⚠ LIVE-UNVERIFIED (CG-93): doc-derived, fake-transport only. Scope: app
+        authentication, `chat.bot` scope. Whether Google answers 403 or 404 for
+        a room the app is not in is exactly what is unverified, so both mean
+        "not in the room". Any other non-200 raises `ChatApiError` with the
+        status and a local reason phrase, never the body.
+        """
+        try:
+            resp = self._client.get(
+                f"{CHAT_API}/{space}",
+                headers={"Authorization": f"Bearer {self._tokens()}"},
+            )
+        except httpx.HTTPError as exc:
+            raise ChatApiError(f"Chat API get_space failed: {type(exc).__name__}") from exc
+        if resp.status_code in (403, 404):
+            return None
+        if resp.status_code != 200:
+            reason = httpx.codes.get_reason_phrase(resp.status_code)
+            raise ChatApiError(
+                f"Chat API get_space failed: HTTP {resp.status_code} {reason}".rstrip()
+            )
+        data = resp.json()
+        return {"space": data.get("name", space), "display_name": data.get("displayName", "")}
