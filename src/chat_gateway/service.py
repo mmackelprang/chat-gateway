@@ -399,8 +399,9 @@ def create_app(registry: Registry, inbox: Inbox, adapters: dict[str, Any],
                           route_severity: str | None = None) -> dict:
         """Route, dedupe, render and enqueue one notification.
 
-        ⚠ `route_severity` DECOUPLES THE DESTINATION FROM THE RENDERING, and
-        only the dead-man path passes it (CG-86 D2). `registry.route_for` is
+        ⚠ `route_severity` DECOUPLES THE DESTINATION FROM THE RENDERING. The
+        dead-man path passes it (CG-86 D2), and since CG-87 so does
+        `/v1/notify`, from the app's optional `route` field. `registry.route_for` is
         `routes.get(severity) or routes.get("default")`, so severity picks the
         SPACE as well as the loudness — in the shipped registry `aitrader`'s
         `alert` and `info` routes are two different identities. Threading is
@@ -561,7 +562,11 @@ def create_app(registry: Registry, inbox: Inbox, adapters: dict[str, Any],
     # -- notifications (accept-fast, async delivery, dedupe) ------------------
     @app.post("/v1/notify", status_code=202)
     def notify(n: Notification, app_id: str = Depends(current_app_id)):
-        return emit_notification(app_id, n)
+        # CG-87: an app may name its route (space) apart from its rendering —
+        # the public form of the dead-man path's `route_severity`. `route_for`
+        # only ever resolves the app's OWN registered routes, so hard rule #4
+        # holds: this picks among spaces the registry already granted.
+        return emit_notification(app_id, n, route_severity=n.route)
 
     # -- dead-man heartbeat checks --------------------------------------------
     @app.post("/v1/heartbeat")
