@@ -234,6 +234,20 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
             secret_changes[url_env] = body.webhook_url.strip()
         fields: list[str] = []
         widened: list[str] = []
+        chosen: list[str] = []  # the identity the write grants: reused or new
+
+        def unheld_app_identity(reg) -> str | None:
+            """Spec §5.1: a `mode: app` identity of this app (by name prefix) in
+            this room that NO app holds is reused rather than duplicated. Read
+            under the lock, so a concurrent grant cannot leave two apps sharing
+            one identity — identities are never shared by this endpoint."""
+            held = {n for a in reg.apps.values() for n in a.identities}
+            for n in sorted(reg.identities):
+                i = reg.identities[n]
+                if (i.mode == "app" and i.space == space and n.startswith(f"{app_id}-")
+                        and n not in held):
+                    return n
+            return None
 
         def mutate(tree):
             apps = _section(tree, "apps")
@@ -255,16 +269,20 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                     raise StoreError(403, locked_message())
             if held := held_in_room(reg):
                 raise StoreError(409, connected_message(held), "refused: already connected")
-            if ident_name in identities:
-                raise StoreError(409, f"identity {ident_name!r} was created since this "
+            reused = unheld_app_identity(reg) if body.sender == "app" else None
+            name = reused or ident_name
+            # The pre-lock name is only for a NEW identity; a reused one exists
+            # by definition and must not trip this.
+            if reused is None and name in identities:
+                raise StoreError(409, f"identity {name!r} was created since this "
                                       "request was checked — try again")
             if url_env:
                 ctx.claim_env_name(url_env)
 
             merged = AppFields(
-                identities=[*(live.identities if live else []), ident_name],
+                identities=[*(live.identities if live else []), name],
                 routes={**(live.routes if live else {}),
-                        **{sev: ident_name for sev in body.severities}},
+                        **{sev: name for sev in body.severities}},
                 allow_inbound=(body.allow_inbound if body.allow_inbound is not None
                                else bool(live and live.allow_inbound)),
                 callback_url=body.callback_url,
@@ -274,14 +292,17 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                 confirm_app_id=body.confirm_app_id,
                 confirm_stranded_alerts=body.confirm_stranded_alerts)
             after_apps, after_spaces = ctx.after_app(app_id, merged)
-            after_spaces[ident_name] = space  # the identity this write creates
+            after_spaces[name] = space  # a created identity is not in the live map
             widened.extend(ctx.guard_inbound(live, merged, app_id, spaces=after_spaces))
             ctx.guard_locked_spaces((after_apps, after_spaces), {app_id})
             ctx.guard_stranded(app_id, live.routes if live else {}, merged.routes,
                                merged.confirm_stranded_alerts)
 
-            ident = CommentedMap()
-            if body.sender == "app":
+            # A reused identity is granted and routed as it stands: no new node.
+            ident = CommentedMap() if reused is None else None
+            if ident is None:
+                pass
+            elif body.sender == "app":
                 ident["display"] = f"{app_id} · {room_name or space}"
                 ident["channel"] = "google_chat"
                 ident["mode"] = "app"
@@ -294,7 +315,9 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                 ident["mode"] = "webhook"
                 ident["webhook_url_env"] = url_env
                 ident["space"] = space
-            identities[ident_name] = ident
+            if ident is not None:
+                identities[name] = ident
+            chosen.append(name)
             fields.extend(ctx.app_map(target, merged, key_env))
             if body.new_app:
                 apps[app_id] = target
@@ -306,7 +329,7 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                           *(["key_env"] if key_env else []), *fields], client=client)
         if widened:
             ctx.audit.record("inbound_widened", app_id, widened, client=client)
-        out = {"app_id": app_id, "identity": ident_name, "space": space}
+        out = {"app_id": app_id, "identity": chosen[0], "space": space}
         if body.new_app:
             out.update({"key": key, "key_env": key_env,
                         "shadows_env_file": key_env in ctx.secrets.hand_env_names})

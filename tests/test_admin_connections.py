@@ -570,3 +570,44 @@ def test_connect_discovery_failure_is_503(gw):
     assert r.status_code == 503
     assert r.json()["category"] == "refused: discovery failed"
     assert "HTTP 500" in r.json()["detail"]
+
+
+def _hand_edit(client, tmp_path, identities: str, apps: str = ""):
+    """Edit registry.yaml by hand, then reload it as an operator would."""
+    p = tmp_path / "registry.yaml"
+    p.write_text(TEXT.replace("apps:\n", identities + "apps:\n") + apps, encoding="utf-8")
+    assert client.post("/admin/api/reload", headers=AUTH).status_code == 200
+
+
+def test_connect_reuses_an_unheld_chat_app_identity_of_the_app(tmp_path, monkeypatch):
+    # a1 already posts in ROOMA (via `ia`), so the leftover lives in NEW1: the
+    # shape a disconnect that kept its identity leaves behind.
+    client, *_ = _build(tmp_path, monkeypatch)
+    _hand_edit(client, tmp_path, "  a1-new-room:\n    display: old\n    mode: app\n"
+                                 "    space: spaces/NEW1\n")
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NEW1", severities=["alert"])
+    assert r.status_code == 201, r.text
+    assert r.json()["identity"] == "a1-new-room"
+    reg = _reg(tmp_path)
+    assert "a1-new-room-2" not in reg.identities
+    assert reg.identities["a1-new-room"].display == "old"  # reused as it stands
+    assert reg.apps["a1"].identities == ["i1", "ia", "a1-new-room"]
+    assert reg.apps["a1"].routes == {"default": "i1", "alert": "a1-new-room"}
+
+
+def test_connect_does_not_reuse_held_or_foreign_identities(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    monkeypatch.setenv("ADM_KO", "cgk_other")
+    _hand_edit(client, tmp_path,
+               "  b9-new-room:\n    display: foreign\n    mode: app\n    space: spaces/NEW1\n"
+               "  a1-held:\n    display: held\n    mode: app\n    space: spaces/NEW1\n",
+               "  other:\n    key_env: ADM_KO\n    identities: [a1-held]\n"
+               "    allow_inbound: false\n")
+    r = _connect(client, app_id="a1", sender="app", space="spaces/NEW1")
+    assert r.status_code == 201, r.text
+    assert r.json()["identity"] == "a1-new-room"
+    reg = _reg(tmp_path)
+    assert reg.identities["a1-new-room"].display == "a1 · New Room"  # newly created
+    assert reg.apps["a1"].identities == ["i1", "ia", "a1-new-room"]
+    assert reg.apps["other"].identities == ["a1-held"]
+    assert not any("b9-new-room" in a.identities for a in reg.apps.values())
