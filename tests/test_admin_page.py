@@ -227,11 +227,12 @@ def _fn(js, head):
     return body[:body.index("\n}\n")]
 
 
-def test_router_knows_the_eight_routes():
+def test_router_knows_every_route():
     js = _js()
     assert "function routeFromHash(" in js
     fn = _fn(js, "function routeFromHash(")
-    for literal in ('"app"', '"identity"', '"room"', '"new-app"', '"new-identity"', '"replace"', '"reveal"', '"board"'):
+    for literal in ('"connections"', '"connect"', '"connection"', '"advanced"', '"board"',
+                    '"app"', '"identity"', '"room"', '"new-app"', '"new-identity"', '"replace"', '"reveal"'):
         assert literal in fn, literal
     for name in ("function navigate(", "function render(", "function guardNavigation(",
                  "function setDirty(", "function notFound(", "function revealView("):
@@ -263,7 +264,9 @@ def test_typed_confirm_is_a_modal_dialog_with_a_gated_verb():
 def test_in_page_wording_and_dialog_shell():
     html = _html()
     assert '<dialog id="confirm"' in html and '<dialog id="shortcuts"' in html
-    for ident in ("nav-board", "nav-new-app", "nav-new-identity", 'id="filter"', 'id="registry-menu"',
+    # CG-93 §4.1: the nav is Connections · Connect a room · Advanced; New app
+    # and New identity moved into the Advanced view's tools row.
+    for ident in ("nav-connections", "nav-connect", "nav-advanced", 'id="filter"', 'id="registry-menu"',
                   "menu-refresh", "menu-reload", "menu-shortcuts", 'id="banners"', 'id="crumbs"',
                   'id="view"', 'id="notices"', 'id="counts"'):
         assert ident in html, ident
@@ -530,3 +533,86 @@ def test_stale_page_panel_picks_the_recovery_by_category():
     assert "Refresh view" in fn and "Reload from disk" in fn
     assert "The registry changed since this page loaded. Your edits are kept." in js
     assert "refused: edited outside the console" in fn
+
+
+# --- CG-93 Task 6: navigation, the Connections home, Test / Verify, Advanced --
+
+def test_home_is_connections_and_board_moves_to_advanced():
+    js, html = _js(), _html()
+    route = _fn(js, "function routeFromHash(")
+    assert 'if (!seg.length) return r("connections", {});' in route
+    assert 'seg[0] === "advanced"' in route and 'return r("board", {});' in route
+    href = _fn(js, "function hrefFor(")
+    assert 'case "connections": return "#/";' in href and 'case "board": return "#/advanced";' in href
+    assert 'case "connect": return "#/connect";' in href and '"#/connection/"' in href
+    rnd = _fn(js, "function render(")
+    assert "connections()" in rnd and "board()" in rnd and "loadRooms(false)" in rnd
+    # nav: three entries, in order; New app / New identity moved into Advanced's tools row
+    order = [html.index(f'id="nav-{n}"') for n in ("connections", "connect", "advanced")]
+    assert order == sorted(order)
+    for text in (">Connections<", ">Connect a room<", ">Advanced<"):
+        assert text in html, text
+    assert "nav-new-app" not in html and "nav-new-identity" not in html and "nav-board" not in html
+    tools = _fn(js, "function advancedTools(")
+    assert '"New app"' in tools and '"New identity"' in tools
+    assert "advancedTools()" in _fn(js, "function board(")
+    for name in ("function connections(", "function appConnectionCard(", "function roomRows(",
+                 "async function testRow(", "async function verifyRow(", "async function loadRooms(",
+                 "function readyRooms("):
+        assert name in js, name
+    # spec §4.2 copy
+    for text in ("Nothing is connected yet.", "Not connected to any room", "granted, no route",
+                 "Room name unavailable — discovery failed", "as Chat Gateway", "Webhook URL not set",
+                 "Ready to connect — the Chat Gateway app is in these rooms, nothing posts:",
+                 "A webhook can only be checked by posting — use Test", "Edit this room"):
+        assert text in js, text
+    card = _fn(js, "function appConnectionCard(")
+    assert 'hrefFor("connect") + "?app=" + encodeURIComponent(appId)' in card
+    # room rows ordered by the first severity routed there, unrouted last
+    assert 'const ROW_ORDER = ["alert", "warning", "info", "default"];' in js
+    assert "ROW_ORDER" in _fn(js, "function roomRows(")
+    # Ready to connect excludes every space any identity names
+    ready = _fn(js, "function readyRooms(")
+    assert "state.identities" in ready and ".space" in ready
+    # the page reaches the discovery endpoint with refresh only on Check again
+    assert '"/admin/api/rooms" + (refresh ? "?refresh=1" : "")' in _fn(js, "async function loadRooms(")
+
+
+def test_test_button_is_disabled_for_ten_seconds():
+    fn = _fn(_js(), "async function testRow(")
+    assert '"/admin/api/test"' in fn
+    assert "10000" in fn
+    assert "disabled = true" in fn
+    assert "explain(e)" in fn  # a refusal renders inline in the row, by category
+
+
+def test_verify_only_for_chat_app_identities():
+    js = _js()
+    fn = _fn(js, "async function verifyRow(")
+    assert 'mode === "app"' in fn
+    assert fn.index('mode === "app"') < fn.index('"/admin/api/verify"')
+    assert "explain(e)" in fn
+    # the Verify button itself is only built for a chat-app identity
+    line = _fn(js, "function senderLine(")
+    assert 'i.mode === "app" ?' in line
+
+
+def test_removed_from_room_needs_a_successful_discovery():
+    js = _js()
+    i = js.index("Chat Gateway is no longer in this room")
+    j = js.rfind("rooms.ok", 0, i)
+    assert j != -1 and i - j < 300
+    assert "rooms.available" in js[j - 200:i]
+
+
+def test_new_refusal_categories_have_one_home():
+    fn = _fn(_js(), "function explain(")
+    for cat in ("refused: test too soon", "refused: identity not held",
+                "refused: no chat app", "refused: not a chat-app identity"):
+        assert f'case "{cat}"' in fn, cat
+
+
+def test_row_actions_wrap_on_a_phone():
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    phone = css[css.index("@media (max-width: 720px)"):]
+    assert ".c-actions" in phone

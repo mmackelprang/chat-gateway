@@ -91,6 +91,11 @@ function explain(e) {
     case "refused: env name in use": return e.message + " — pick another id; the variable name is derived from it.";
     case "refused: still granted": return e.message + " — remove the grant from each holder first.";
     case "refused: secret in process env": return e.message + " — that value is set in the process environment; change it there.";
+    // CG-93: Test and Verify refusals, rendered inline in the room row.
+    case "refused: test too soon": return e.message + " — one test per app and sender every 10 seconds.";
+    case "refused: identity not held": return e.message + " — the app no longer holds this sender; use Registry › Refresh view.";
+    case "refused: no chat app": return e.message + ".";
+    case "refused: not a chat-app identity": return e.message + " — use Test instead.";
     default: break;
   }
   switch (e.status) {
@@ -443,7 +448,7 @@ function boardEmpty(kind, nApps, nIdents) {
       : nApps + " apps and nothing to send as. Every grant list is empty.";
   const identityBtn = el("button", { type: "button", class: kind === "apps" ? "" : "primary", text: "Create an identity", on: { click: () => navigate(hrefFor("new-identity")) } });
   const appBtn = el("button", { type: "button", class: kind === "apps" ? "primary" : "", text: "Register an app", on: { click: () => navigate(hrefFor("new-app")) } });
-  view(el("div", { class: "card" }, el("p", { text: text }),
+  view(advancedTools(), el("div", { class: "card" }, el("p", { text: text }),
     el("p", {}, kind === "apps" ? null : identityBtn, " ", kind === "identities" ? null : appBtn),
     el("p", { class: "muted small", text: "Prefer the manual runbook? docs/registering-an-app.md" })));
 }
@@ -510,6 +515,7 @@ function board() {
   const roomKeys = Object.keys(state.rooms || {});
   const nOpen = roomKeys.filter((k) => expanded.has(k)).length;
   view(
+    advancedTools(),
     f.summary ? el("p", { class: "muted small", text: f.summary }) : null,
     el("div", { class: "matrix-tools" },
       el("button", { type: "button", id: "expand-all", text: "Expand all rooms", disabled: nOpen === roomKeys.length, on: { click: expandAll } }),
@@ -518,6 +524,240 @@ function board() {
     el("div", { class: "matrix-wrap", role: "region", "aria-label": "Grant matrix (scrolls)" }, table),
     legend(),
     el("div", { class: "cards" }, f.apps.map(appCard)));
+}
+// CG-93 §4.1: the board is the Advanced view; New app and New identity moved
+// here from the nav. Not .matrix-tools, which the phone layout hides.
+function advancedTools() {
+  return el("div", { class: "advanced-tools" },
+    el("span", { class: "muted small", text: "Advanced — the grant matrix and its inspectors." }),
+    el("button", { type: "button", text: "New app", on: { click: () => navigate(hrefFor("new-app")) } }),
+    el("button", { type: "button", text: "New identity", on: { click: () => navigate(hrefFor("new-identity")) } }));
+}
+
+// --------------------------------------------------------- connections ---
+// CG-93 §4.2: the home screen. One card per app, one row per room it holds an
+// identity in, one sender line per identity there (C8), each with Test and —
+// Chat-app senders only — Verify. Room names come from discovery
+// (GET /admin/api/rooms), loaded beside state: its failure only costs names,
+// Verify and the Ready list, never the cards (controller ruling).
+let rooms = null; // the last discovery answer; null = not loaded yet, or the call failed (roomsError)
+let roomsError = null;
+let roomsSeq = 0; // an older answer arriving late never overwrites a newer one
+const ROW_ORDER = ["alert", "warning", "info", "default"];
+const NO_ROUTE = "granted, no route";
+const testBusy = new Set(); // "app\nidentity": a test in flight or inside its 10 s window
+const testButtons = new Map(); // same key -> the Test button on screen now
+const resultEls = new Map(); // result key -> the result line on screen now
+const rowResults = new Map(); // result key -> { cls, text }, so a repaint keeps a result
+
+async function loadRooms(refresh) {
+  const seq = ++roomsSeq;
+  let got = null, err = null;
+  try { got = await api("GET", "/admin/api/rooms" + (refresh ? "?refresh=1" : "")); }
+  catch (e) { err = e; }
+  if (seq !== roomsSeq) return;
+  if (err && err.status === 401) { fail(err); return; }
+  rooms = got; roomsError = err;
+  if (state && routeFromHash().name === "connections") repaintConnections();
+}
+// A late discovery answer repaints the home screen; focus stays on the
+// control that held it (buttons carry a data-focus-key).
+function repaintConnections() {
+  const a = document.activeElement;
+  const k = a && a.dataset ? a.dataset.focusKey : null;
+  connections();
+  if (k) { const b = [...document.querySelectorAll("[data-focus-key]")].find((x) => x.dataset.focusKey === k); if (b) b.focus(); }
+}
+
+function discoveredName(space) {
+  const r = rooms && rooms.available && (rooms.rooms || []).find((x) => x.space === space);
+  return r && r.display_name ? r.display_name : "";
+}
+function roomName(space) { return discoveredName(space) || roomLabel(space); }
+function discoveryFailed() { return !!roomsError || !!(rooms && rooms.available && !rooms.ok); }
+function verifyUnavailable() {
+  if (!(state.adapters_available && state.adapters_available.app)) return "The gateway has no service account, so it cannot ask Google about rooms — the webhook path still works.";
+  if (rooms && rooms.available === false) return rooms.reason;
+  return "";
+}
+
+// The rooms an app posts into: its identities grouped by space, each with the
+// severities routed to an identity homed there, ordered by the first such
+// severity (alert, warning, info, default); rooms with no route last.
+function roomRows(appId) {
+  const a = state.apps[appId];
+  const bySpace = new Map();
+  for (const n of a.identities) {
+    const i = state.identities[n];
+    if (!i) continue;
+    const sp = i.space || "";
+    if (!bySpace.has(sp)) bySpace.set(sp, { space: sp, identities: [], severities: [] });
+    bySpace.get(sp).identities.push(n);
+  }
+  for (const sev of ROW_ORDER) {
+    const n = a.routes[sev], i = n && state.identities[n];
+    if (i && bySpace.has(i.space || "")) bySpace.get(i.space || "").severities.push(sev);
+  }
+  const rank = (r) => (r.severities.length ? ROW_ORDER.indexOf(r.severities[0]) : ROW_ORDER.length);
+  return [...bySpace.values()].sort((x, y) => rank(x) - rank(y));
+}
+
+function showRow(out, cls, text) {
+  const key = out.dataset.key;
+  rowResults.set(key, { cls, text });
+  const cur = resultEls.get(key) || out;
+  cur.className = ("c-result " + cls).trim();
+  cur.textContent = text;
+}
+
+// One sender line: room and severities on the room's first line only, then
+// the sender, then the actions; state lines and the result span the row.
+function senderLine(appId, row, n, first) {
+  const i = state.identities[n], key = appId + "\n" + n, where = roomName(row.space);
+  const out = el("p", { class: "c-result", role: "status", "data-key": key });
+  resultEls.set(key, out);
+  const prev = rowResults.get(key);
+  if (prev) { out.className = ("c-result " + prev.cls).trim(); out.textContent = prev.text; }
+  const testBtn = el("button", { type: "button", text: "Test", disabled: testBusy.has(key), "data-focus-key": "test\n" + key,
+    "aria-label": "Test " + n + " in " + where, title: i.mode === "app" ? null : "A webhook can only be checked by posting — use Test",
+    on: { click: () => testRow(appId, n, out, testBtn) } });
+  testButtons.set(key, testBtn);
+  const reason = verifyUnavailable();
+  const verifyBtn = i.mode === "app" ? el("button", { type: "button", text: "Verify", disabled: !!reason, "data-focus-key": "verify\n" + key,
+    "aria-label": "Verify " + n + " in " + where, title: reason || "Ask Google whether the Chat Gateway app is in this room, without posting",
+    on: { click: () => verifyRow(n, out, verifyBtn) } }) : null;
+  const menu = first && row.space ? el("details", { class: "rowmenu" },
+    el("summary", { "aria-label": "More for " + where, text: "⋯" }),
+    el("div", {}, el("a", { href: hrefFor("connection", [appId, roomSegment(row.space)]), text: "Edit this room" }))) : null;
+  const states = [];
+  // Only a SUCCESSFUL discovery may say the app left: a failed one says nothing about membership.
+  if (i.mode === "app" && row.space && rooms && rooms.available && rooms.ok && !rooms.rooms.some((r) => r.space === row.space)) {
+    states.push(el("span", { class: "error", text: "Chat Gateway is no longer in this room" }));
+  }
+  if (i.mode === "webhook" && !i.env_resolved) states.push(el("span", { class: "error", text: "Webhook URL not set" }));
+  const sevs = row.severities.length === ROW_ORDER.length ? ["all severities"] : row.severities;
+  return [
+    el("div", { class: "c-room" }, first ? [el("strong", { title: row.space || null, text: where }),
+      row.space && discoveryFailed() ? el("span", { class: "muted small", text: "Room name unavailable — discovery failed" }) : null] : null),
+    el("div", { class: "c-sevs" }, first ? (sevs.length ? chips(sevs) : el("span", { class: "muted small", text: NO_ROUTE })) : null),
+    el("div", { class: "c-who" }, i.mode === "app" ? el("span", { text: "as Chat Gateway" }) : [avatarMark(i.avatar, 16), i.display || n]),
+    el("div", { class: "c-actions" }, testBtn, verifyBtn, menu),
+    states.length ? el("p", { class: "c-state" }, states) : null,
+    out];
+}
+
+// Spec §4.2 replies line, from the same data as receivesLine (the saved
+// state.rooms[*].inbound_apps); its full sentence is the tooltip.
+function repliesLine(appId, a) {
+  const parts = ["Replies: " + (a.allow_inbound ? "on" : "off")];
+  if (a.allow_inbound) {
+    const from = Object.keys(state.rooms || {}).filter((k) => k && state.rooms[k].inbound_apps.includes(appId)).map(roomName);
+    parts.push(from.length ? "from " + from.join(", ") : "from no room yet");
+    const n = (a.allowed_users || []).length;
+    parts.push(n ? n + (n === 1 ? " allowed user" : " allowed users") : "anyone in the room");
+    parts.push(a.callback_url_set ? "pushed to callback" : "polled");
+  }
+  if (a.inbound_locked) parts.push("room grants are a registry file edit (inbound_locked)");
+  return el("p", { class: "replies muted small", title: receivesLine(appId, a, a.allow_inbound, a.identities) }, parts.join(" · "));
+}
+
+function appConnectionCard(appId) {
+  const a = state.apps[appId];
+  const rows = roomRows(appId);
+  const connectHere = el("button", { type: "button", text: "Connect a room", disabled: !!a.inbound_locked, title: a.inbound_locked ? FILE_EDIT : null,
+    on: { click: () => navigate(hrefFor("connect") + "?app=" + encodeURIComponent(appId)) } });
+  return el("section", { class: "conncard", "aria-label": "App " + appId },
+    el("div", { class: "conncard-head" },
+      el("h3", { text: appId }), statusStrip(appId, a),
+      el("button", { type: "button", text: "Edit", "aria-label": "Edit " + appId, "data-focus-key": "edit\n" + appId, on: { click: () => navigate(hrefFor("app", appId)) } })),
+    rows.length ? el("div", { class: "connrows" }, rows.map((r) => r.identities.map((n, k) => senderLine(appId, r, n, k === 0))))
+      : el("p", { class: "muted" }, "Not connected to any room ", connectHere),
+    repliesLine(appId, a));
+}
+
+// Rooms the Chat Gateway app is in that no identity in the registry names.
+function readyRooms(found) {
+  const named = new Set(Object.values(state.identities).map((i) => i.space).filter(Boolean));
+  return ((found && found.rooms) || []).filter((r) => !named.has(r.space));
+}
+function readySection() {
+  const again = el("button", { type: "button", text: "Check again", "data-focus-key": "rooms-again", on: { click: () => loadRooms(true) } }); // not disabled: that would drop focus; roomsSeq absorbs repeats
+  let body;
+  if (!rooms && !roomsError) body = el("p", { class: "muted small", text: "Checking which rooms the Chat Gateway app is in…" });
+  else if (roomsError) body = el("p", { class: "muted small" }, "Ready to connect is hidden: listing rooms failed (" + explain(roomsError) + "). ", again);
+  else if (!rooms.available) body = el("p", { class: "muted small", text: "Ready to connect is hidden: " + rooms.reason + "." });
+  else if (!rooms.ok) body = el("p", { class: "muted small" }, "Ready to connect is hidden: room discovery failed (" + (rooms.error || "no detail") + "). ", again);
+  else {
+    const ready = readyRooms(rooms);
+    body = [el("h3", { text: "Ready to connect — the Chat Gateway app is in these rooms, nothing posts:" }),
+      ready.length ? el("ul", { class: "ready" }, ready.map((r) => el("li", {},
+        el("span", { title: r.space, text: r.display_name || r.space }),
+        el("button", { type: "button", text: "Connect", "aria-label": "Connect " + (r.display_name || r.space),
+          on: { click: () => navigate(hrefFor("connect") + "?space=" + encodeURIComponent(r.space)) } }))))
+        : el("p", { class: "muted small", text: "None — every room the Chat Gateway app is in already has a sender." }),
+      el("p", {}, again)];
+  }
+  return el("section", { class: "ready-section", "aria-label": "Ready to connect" }, body);
+}
+
+function connections() {
+  const ids = Object.keys(state.apps);
+  testButtons.clear(); resultEls.clear();
+  const connect = (cls) => el("button", { type: "button", class: cls, text: cls ? "+ Connect a room" : "Connect a room", on: { click: () => navigate(hrefFor("connect")) } });
+  view(el("div", { class: "conn-head" }, el("h2", { text: "Connections" }), connect("primary")),
+    ids.length ? ids.map(appConnectionCard)
+      : el("div", { class: "card" }, el("p", { text: "Nothing is connected yet." }), el("p", {}, connect(""))),
+    readySection());
+}
+
+// Spec §4.5. Disabled while in flight and for 10 s after, so a double click
+// posts once; the server refuses a second test inside 10 s as well (429).
+async function testRow(appId, identity, out, btn) {
+  const key = appId + "\n" + identity;
+  if (testBusy.has(key)) return;
+  testBusy.add(key);
+  if (btn) btn.disabled = true;
+  showRow(out, "", "Sending a test message…");
+  try {
+    const r = await api("POST", "/admin/api/test", { app_id: appId, identity });
+    if (r.status === "delivered") showRow(out, "ok", "Delivered");
+    else showRow(out, "error", "Failed — " + (r.detail || "no detail"));
+  } catch (e) {
+    if (e.status === 401) fail(e); else showRow(out, "error", explain(e));
+  } finally {
+    setTimeout(() => { testBusy.delete(key); const b = testButtons.get(key); if (b && b.isConnected) b.disabled = false; }, 10000);
+  }
+}
+
+// Spec §4.5: asks Google, posts nothing. A webhook has no silent check.
+async function verifyRow(identity, out, btn) {
+  const i = state.identities[identity];
+  if (!(i && i.mode === "app")) return;
+  if (btn) btn.disabled = true;
+  showRow(out, "", "Asking Google…");
+  try {
+    const r = await api("POST", "/admin/api/verify", { identity });
+    if (r.in_room) showRow(out, "ok", "The Chat Gateway app is in " + (r.display_name || roomName(i.space)));
+    else showRow(out, "error", "Not in this room — add it in Google Chat");
+  } catch (e) {
+    if (e.status === 401) fail(e); else showRow(out, "error", explain(e));
+  } finally { if (btn && btn.isConnected) btn.disabled = false; }
+}
+
+// Routed now so links resolve; the flow (spec §4.3) and the room editor
+// (§4.4) are built by later CG-93 tasks and replace these two.
+function connectFlow(query) {
+  const app = query.get("app"), space = query.get("space");
+  view(el("div", { class: "card" }, el("h2", { text: "Connect a room" }),
+    el("p", { text: "The guided flow is not built yet. Until it is: Advanced › New identity creates the sender, then the app's settings grant it and route severities to it." }),
+    app || space ? el("p", { class: "muted small", text: "Chosen: " + [app ? "app " + app : null, space ? "room " + roomName(space) : null].filter(Boolean).join(" · ") }) : null,
+    el("p", {}, el("button", { type: "button", class: "primary", text: "Open Advanced", on: { click: () => navigate(hrefFor("board")) } }))));
+}
+function connectionEditor(appId, seg) {
+  const space = "spaces/" + seg;
+  view(el("div", { class: "card" }, el("h2", { text: appId + " in " + roomName(space) }),
+    el("p", { text: "The room editor is not built yet. This room's severities and sender are edited in the app's settings for now." }),
+    el("p", {}, el("button", { type: "button", class: "primary", text: "Open " + appId + "'s settings", on: { click: () => navigate(hrefFor("app", appId)) } }))));
 }
 
 // ------------------------------------------------------------ app form ---
@@ -798,7 +1038,7 @@ function shortcutsDialog() {
   const row = (k, t) => el("li", {}, el("kbd", { text: k }), " " + t);
   dlg.replaceChildren(...toNodes([
     el("h2", { id: "shortcuts-title", text: "Keyboard shortcuts" }),
-    el("ul", {}, row("/", "filter apps and identities"), row("Escape", "back to the board; cancels a dialog"), row("?", "this list")),
+    el("ul", {}, row("/", "filter apps and identities"), row("Escape", "back to Connections; cancels a dialog"), row("?", "this list")),
     el("p", { class: "muted", text: "Nothing here writes: there are no single-letter verbs." }),
     el("p", {}, close)]));
   dialogClosed(dlg, trigger);
@@ -1101,7 +1341,7 @@ function identityCreated(r, ticket) {
     el("p", {}, ticket
       ? el("button", { type: "button", class: "primary", text: "Back to new app (pre-granted)", on: { click: onBack } })
       : [el("button", { type: "button", class: "primary", text: "Open identity", on: { click: () => navigate(hrefFor("identity", r.name)) } }), " ",
-        el("button", { type: "button", text: "Board", on: { click: () => navigate(hrefFor("board")) } })])));
+        el("button", { type: "button", text: "Advanced", on: { click: () => navigate(hrefFor("board")) } })])));
 }
 
 // --------------------------------------------------- replace webhook ---
@@ -1362,7 +1602,10 @@ function routeKey(hash) { return hash || "#/"; }
 function hrefFor(name, id) {
   const e = encodeURIComponent(id == null ? "" : id);
   switch (name) {
-    case "board": return "#/";
+    case "connections": return "#/";
+    case "connect": return "#/connect";
+    case "connection": return "#/connection/" + id.map(encodeURIComponent).join("/"); // id = [app, space segment]
+    case "board": return "#/advanced";
     case "app": return "#/app/" + e;
     case "identity": return "#/identity/" + e;
     case "replace": return "#/identity/" + e + "/replace";
@@ -1382,7 +1625,10 @@ function routeFromHash() {
   const query = new URLSearchParams(q < 0 ? "" : raw.slice(q + 1));
   const r = (name, params) => ({ name, params, query });
   const seg = path.split("/").filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch (_) { return x; } });
-  if (!seg.length) return r("board", {});
+  if (!seg.length) return r("connections", {});
+  if (seg[0] === "advanced" && seg.length === 1) return r("board", {});
+  if (seg[0] === "connect" && seg.length === 1) return r("connect", {});
+  if (seg[0] === "connection" && seg.length === 3) return r("connection", { app: seg[1], space: seg[2] });
   if (seg[0] === "app" && seg.length === 2) return r("app", { id: seg[1] });
   if (seg[0] === "identity" && seg.length === 2) return r("identity", { id: seg[1] });
   if (seg[0] === "identity" && seg.length === 3 && seg[2] === "replace") return r("replace", { id: seg[1] });
@@ -1411,7 +1657,7 @@ function setCrumbs(...parts) {
   });
   $("crumbs").replaceChildren(...toNodes(nodes));
 }
-const NAV_ROUTES = [["nav-board", "board"], ["nav-new-app", "new-app"], ["nav-new-identity", "new-identity"]];
+const NAV_ROUTES = [["nav-connections", "connections"], ["nav-connect", "connect"], ["nav-advanced", "board"]];
 function setNav(name) {
   for (const [id, n] of NAV_ROUTES) {
     if (n === name) $(id).setAttribute("aria-current", "page"); else $(id).removeAttribute("aria-current");
@@ -1421,7 +1667,7 @@ function setNav(name) {
 function notFound(kind, id) {
   setNav(null); setCrumbs({ text: "Unknown " + kind });
   view(el("div", { class: "card" }, el("h2", { text: "No " + kind + " “" + id + "”" }),
-    el("p", {}, el("a", { href: hrefFor("board"), text: "Back to the board" }))));
+    el("p", {}, el("a", { href: hrefFor("connections"), text: "Back to Connections" }))));
   return null;
 }
 
@@ -1438,7 +1684,7 @@ function revealView() {
     setCrumbs({ text: "Key" });
     view(el("div", { class: "card" }, el("h2", { text: "No key to show" }),
       el("p", { text: "A key is shown exactly once, at the moment it is minted. If you reloaded this page the key is gone — rotate again to get a new one." }),
-      el("p", {}, el("a", { href: hrefFor("board"), text: "Back to the board" }))));
+      el("p", {}, el("a", { href: hrefFor("connections"), text: "Back to Connections" }))));
     return;
   }
   setCrumbs({ text: "App " + revealData.app_id, href: hrefFor("app", revealData.app_id) }, { text: "API key" });
@@ -1451,12 +1697,25 @@ function render() {
   if (!state) { view(loadError ? boardError(loadError) : boardLoading()); return; }
   const { name, params, query } = routeFromHash();
   if (name !== "reveal") revealData = null;
+  const entering = lastRenderedHash !== shownHash;
   if (lastRenderedHash !== null && lastRenderedHash !== shownHash) for (const n of $("notices").querySelectorAll(".notice.alert")) n.remove();
   lastRenderedHash = shownHash;
   if (name !== "new-app" && name !== "new-identity") draft = null;
   setCrumbs();
   switch (name) {
-    case "board": setNav("board"); board(); break;
+    case "connections":
+      setNav("connections");
+      if (entering) rowResults.clear();
+      connections();
+      if (entering) loadRooms(false); // beside state, never blocking the cards
+      break;
+    case "board": setNav("board"); setCrumbs({ text: "Advanced" }); board(); break;
+    case "connect": setNav("connect"); setCrumbs({ text: "Connect a room" }); connectFlow(query); break;
+    case "connection": {
+      const a = (Object.hasOwn(state.apps, params.app) && state.apps[params.app]) || notFound("app", params.app);
+      if (a) { setNav(null); setCrumbs({ text: "Connections", href: hrefFor("connections") }, { text: params.app + " · room " + params.space }); connectionEditor(params.app, params.space); }
+      break;
+    }
     case "app": {
       const a = (Object.hasOwn(state.apps, params.id) && state.apps[params.id]) || notFound("app", params.id);
       if (a) { setNav(null); setCrumbs({ text: "App " + params.id }); appInspector(params.id, query); }
@@ -1482,8 +1741,8 @@ function render() {
       if (r) { setNav(null); setCrumbs({ text: "Room " + params.id }); roomInspector(key); }
       break;
     }
-    case "new-app": setNav("new-app"); setCrumbs({ text: "New app" }); newApp(); break;
-    case "new-identity": setNav("new-identity"); setCrumbs({ text: "New identity" }); newIdentity(query); break;
+    case "new-app": setNav("board"); setCrumbs({ text: "Advanced", href: hrefFor("board") }, { text: "New app" }); newApp(); break;
+    case "new-identity": setNav("board"); setCrumbs({ text: "Advanced", href: hrefFor("board") }, { text: "New identity" }); newIdentity(query); break;
     case "reveal": revealView(); break;
     default: notFound(params.kind, params.id);
   }
@@ -1522,7 +1781,7 @@ function onKey(ev) {
   const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
   if (ev.key === "Escape") {
     if (routeFromHash().name === "reveal") return; // the key's only way out is Done
-    if (!$("console").hidden) { ev.preventDefault(); navigate(hrefFor("board")); }
+    if (!$("console").hidden) { ev.preventDefault(); navigate(hrefFor("connections")); }
   } else if (ev.key === "/" && !typing && !$("console").hidden) {
     ev.preventDefault(); guardNavigation(() => $("filter").focus());
   } else if (ev.key === "?" && !typing && !$("console").hidden) {
@@ -1565,9 +1824,9 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (e) { adminKey = ""; $("login-error").textContent = e.message; }
   });
   document.addEventListener("keydown", onKey);
-  $("nav-board").addEventListener("click", () => navigate(hrefFor("board")));
-  $("nav-new-app").addEventListener("click", () => navigate(hrefFor("new-app")));
-  $("nav-new-identity").addEventListener("click", () => navigate(hrefFor("new-identity")));
+  $("nav-connections").addEventListener("click", () => navigate(hrefFor("connections")));
+  $("nav-connect").addEventListener("click", () => navigate(hrefFor("connect")));
+  $("nav-advanced").addEventListener("click", () => navigate(hrefFor("board")));
   $("filter").addEventListener("input", () => {
     const typed = $("filter").value;
     if (routeFromHash().name === "board") { filterText = typed; render(); return; }
