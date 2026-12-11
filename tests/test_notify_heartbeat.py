@@ -444,15 +444,166 @@ def test_a_dropped_counter_is_still_recoverable_from_the_delivery_log(
 def test_card_severities_keep_the_full_counter():
     """Degradation is the info path's business only. A card severity's `text` is
     the prefix plus a title capped at 200, thousands of characters clear of
-    TEXT_MAX, so its counter never has to give anything up — in the text line or
-    in the card header."""
+    TEXT_MAX, so its counter never has to give anything up. Since CG-87 the
+    `text` line is the ONLY place the counter appears — there is no card header
+    to carry a second copy."""
     full = " (×4 since last notice)"
     for severity in ("alert", "warning"):
         msg = render(Notification(severity=severity, title="t" * 200, body="b" * 4000),
                      "aitrader", 4)
         assert msg.text.endswith(full)
-        assert full in msg.cards[0]["card"]["header"]["title"]
+        assert "header" not in msg.cards[0]["card"]
         assert len(msg.text) <= TEXT_MAX
+
+
+# --- presentation (CG-87, owner decisions 2026-12-11) ------------------------
+#
+# Four owner decisions, one per block below: the card loses its header (the
+# `text` line already carries severity and title), `route` picks the space
+# independently of the rendering, `action` renders on info, and `link` is a
+# transport-level field rendered per severity.
+
+def test_card_has_no_header_and_never_repeats_severity_title_or_app_id():
+    n = Notification(severity="warning", title="[alphaforge] Momentum — book paused",
+                     body="Holdings do not match.", action="Check the account.")
+    msg = render(n, "aitrader")
+    card = msg.cards[0]["card"]
+    assert "header" not in card
+    dumped = json.dumps(card, ensure_ascii=False)
+    assert "WARNING" not in dumped and SEVERITY_EMOJI["warning"] not in dumped
+    assert n.title not in dumped
+    assert "aitrader" not in dumped
+    # The text line is unchanged: it is what a phone notification shows.
+    assert msg.text == f"{severity_prefix('warning')}{n.title}"
+
+
+def test_card_widget_order_is_body_action_link_timestamp():
+    n = Notification(severity="alert", title="t", body="B", action="A",
+                     link={"url": "https://app.example:8443/real-money", "label": "Real Money"},
+                     timestamp=dt.datetime(2026, 12, 11, 8, 45, tzinfo=dt.timezone(dt.timedelta(hours=-5))))
+    widgets = render(n, "aitrader").cards[0]["card"]["sections"][0]["widgets"]
+    assert widgets[0] == {"textParagraph": {"text": "B"}}
+    assert widgets[1]["decoratedText"]["topLabel"] == "What to do"
+    assert widgets[2] == {"buttonList": {"buttons": [{
+        "text": "Real Money",
+        "onClick": {"openLink": {"url": "https://app.example:8443/real-money"}}}]}}
+    # Short, named, and converted to UTC — never raw isoformat().
+    assert widgets[3] == {"textParagraph": {"text": "<i>11 Dec 2026 13:45 UTC</i>"}}
+
+
+def test_naive_timestamp_is_read_as_utc():
+    n = Notification(severity="alert", title="t", timestamp=dt.datetime(2026, 1, 2, 3, 4))
+    widgets = render(n, "aitrader").cards[0]["card"]["sections"][0]["widgets"]
+    assert widgets == [{"textParagraph": {"text": "<i>2 Jan 2026 03:04 UTC</i>"}}]
+
+
+def test_card_with_nothing_but_a_title_sends_no_card():
+    """With the header gone, a card holding only the title would repeat the
+    text line. Nothing to put in it means no card at all."""
+    msg = render(Notification(severity="alert", title="down"), "aitrader")
+    assert not msg.cards
+    assert msg.text == f"{severity_prefix('alert')}down"
+
+
+def test_info_renders_action_and_link_lines_in_order():
+    n = Notification(severity="info", title="T", body="B", action="nothing.",
+                     link={"url": "https://app.example/strategies/x", "label": "its page"})
+    msg = render(n, "aitrader")
+    assert not msg.cards
+    assert msg.text == (f"{severity_prefix('info')}T\nB\n*What to do:* nothing.\n"
+                        "<https://app.example/strategies/x|its page>")
+
+
+def test_info_action_without_body_still_renders():
+    msg = render(Notification(severity="info", title="T", action="nothing."), "aitrader")
+    assert msg.text == f"{severity_prefix('info')}T\n*What to do:* nothing."
+
+
+def test_info_budget_counts_action_and_link_lines(registry, tmp_path):
+    """The extra lines share the one plain-text field, so they count. Exactly
+    at the limit is accepted and renders to at most TEXT_MAX; one over is 422."""
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    _, app, adapter = make_client(registry, clock, tmp_path)
+    client = TestClient(app, raise_server_exceptions=False)
+    link = {"url": "https://app.example/p", "label": "page"}
+    extras = len("\n*What to do:* go") + len("\n<https://app.example/p|page>")
+    base = _info_payload(info_max_combined_length() - extras)
+    ok = {**base, "action": "go", "link": link}
+    assert client.post("/v1/notify", headers=AUTH, json=ok).status_code == 202
+    app.state.dispatcher.process_due()
+    (_, msg), = adapter.sent
+    assert len(msg.text) == TEXT_MAX
+
+    over = {**_info_payload(info_max_combined_length() - extras + 1), "action": "go", "link": link}
+    r = client.post("/v1/notify", headers=AUTH, json=over)
+    assert r.status_code == 422
+    assert str(info_max_combined_length()) in str(r.json()["detail"])
+
+
+def test_info_dedupe_counter_still_yields_with_extra_lines():
+    link = {"url": "https://a.example/p", "label": "p"}
+    extras = len("\n*What to do:* go") + len("\n<https://a.example/p|p>")
+    n = Notification(severity="info", title="t" * 200,
+                     body="b" * (info_max_combined_length() - 200 - extras),
+                     action="go", link=link)
+    msg = render(n, "aitrader", occurrences=7)
+    assert len(msg.text) <= TEXT_MAX
+    assert msg.text.endswith("<https://a.example/p|p>")
+
+
+@pytest.mark.parametrize("link", [
+    {"url": "javascript:alert(1)", "label": "x"},
+    {"url": "ftp://a.example/x", "label": "x"},
+    {"url": "https://", "label": "x"},
+    {"url": "https://a.example/a b", "label": "x"},
+    {"url": "https://a.example/a|b", "label": "x"},
+    {"url": "https://a.example/a>b", "label": "x"},
+    {"url": "https://a.example/" + "a" * 2000, "label": "x"},
+    {"url": "https://a.example/", "label": ""},
+    {"url": "https://a.example/", "label": "a|b"},
+    {"url": "https://a.example/", "label": "a>b"},
+    {"url": "https://a.example/", "label": "a<b"},
+    {"url": "https://a.example/", "label": "two\nlines"},
+    {"url": "https://a.example/", "label": "x" * 61},
+])
+def test_bad_link_is_422(registry, tmp_path, link):
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    client, _, _ = make_client(registry, clock, tmp_path)
+    r = client.post("/v1/notify", headers=AUTH,
+                    json={"severity": "info", "title": "t", "link": link})
+    assert r.status_code == 422, link
+
+
+def test_route_picks_the_space_and_severity_picks_the_rendering(registry, tmp_path):
+    """The quiet all-clear: rendered info, delivered to the ALERT identity, in
+    the alert's thread. The public form of CG-86's internal route_severity."""
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    client, app, adapter = make_client(registry, clock, tmp_path)
+    r = client.post("/v1/notify", headers=AUTH, json={
+        "severity": "info", "route": "alert", "title": "Trading — turned back on",
+        "thread_key": "trading-switch"})
+    assert r.status_code == 202
+    app.state.dispatcher.process_due()
+    (ident, msg), = adapter.sent
+    assert ident == "aitrader-alerts"
+    assert not msg.cards and msg.text.startswith(severity_prefix("info"))
+    assert msg.thread_key == "trading-switch"
+
+
+def test_route_defaults_to_severity(registry, tmp_path):
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    client, app, adapter = make_client(registry, clock, tmp_path)
+    client.post("/v1/notify", headers=AUTH, json={"severity": "info", "title": "x"})
+    app.state.dispatcher.process_due()
+    assert adapter.sent[0][0] == "aitrader-reports"
+
+
+def test_unknown_route_is_422(registry, tmp_path):
+    clock = Clock(dt.datetime(2026, 7, 24, 12, 0, tzinfo=UTC))
+    client, _, _ = make_client(registry, clock, tmp_path)
+    r = client.post("/v1/notify", headers=AUTH,
+                    json={"severity": "info", "route": "default", "title": "x"})
+    assert r.status_code == 422
 
 
 # --- dedupe (acceptance #2) --------------------------------------------------

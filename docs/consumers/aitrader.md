@@ -45,11 +45,13 @@ Request (`notifications.py:35-52`):
 |---|---|---|---|---|
 | `severity` | str | **yes** | `alert` \| `warning` \| `info` | anything else → **422** before routing |
 | `title` | str | **yes** | 1–200 chars | |
-| `body` | str | no | ≤ 4000 | markdown. On `info` only, `len(title) + len(body)` must also be ≤ **3989** — a **422** naming the limit; **see §11** |
-| `action` | str | no | ≤ 200 | the "what to do" line; **rendered only on `alert`/`warning`** |
+| `route` | str | no | `alert` \| `warning` \| `info` | **since CG-87.** Which of your routes (spaces) delivers it; defaults to `severity`. `severity` still picks the rendering. Anything else → **422**. See §3 |
+| `body` | str | no | ≤ 4000 | markdown. On `info` only, `len(title) + len(body)` plus the action and link lines must also be ≤ **3989** — a **422** naming the limit; **see §11** |
+| `action` | str | no | ≤ 200 | the "what to do" line. A bold card line on `alert`/`warning`; **since CG-87** a closing `*What to do:* …` line on `info` |
+| `link` | object | no | `url` http/https ≤ 2000, `label` 1–60 | **since CG-87.** A button on cards, a `<url\|label>` line on `info`. `url` may not contain whitespace or `\| < >`; `label` may not contain a newline or `\| < >` → **422** |
 | `dedupe_key` | str | no | ≤ 128 | see §5 |
 | `thread_key` | str | no | ≤ 128 | same key → same Chat thread |
-| `timestamp` | datetime | no | — | **rendered only on `alert`/`warning`** |
+| `timestamp` | datetime | no | — | **rendered only on `alert`/`warning`**, as `11 Dec 2026 13:45 UTC` (converted to UTC; naive = UTC). Chat already stamps every post, so most senders leave it out |
 | `source` | str | no | — | **accepted and ignored.** The authenticated app is authoritative — the gateway uses your key-derived app id everywhere (routing, dedupe, the delivery log). Keep sending it if your client already does; it changes nothing. |
 
 Unknown extra fields are ignored, not rejected.
@@ -150,6 +152,15 @@ arrive in `aitrader-alerts` rendered `info`. The table above still describes
 the only home for it — severity picks the destination SPACE, and threading is
 per-space.
 
+**Since CG-87 (2026-12-11) you can do the same on `/v1/notify`**, with the
+optional `route` field. The table is then read with `route` in place of
+`severity`; the rendering still follows `severity`. The case it exists for is a
+**quiet all-clear for an alert**: `{"severity": "info", "route": "alert",
+"thread_key": "<the alert's thread_key>"}` posts a plain reply into the alert's
+own thread in `aitrader-alerts`, without the alert's card. `route` can only name
+one of your own routes, so it reaches no space the registry did not already
+grant you.
+
 ---
 
 ## 4. Rendering — what actually lands in the space
@@ -158,26 +169,42 @@ One function, `notifications.py:55-78`. Emoji are the only "loudness" mechanism 
 there is no colour field on a Chat card, so `SEVERITY_EMOJI` is it:
 `{"alert": "⚠️🔴", "warning": "🟠", "info": "ℹ️"}`.
 
-**`alert` and `warning` → Cards v2.** Identical structure; only the emoji and the
-`[SEVERITY]` word differ.
+**`alert` and `warning` → a text line plus a Cards v2 card.** Identical
+structure; only the emoji and the `[SEVERITY]` word differ.
 
-- header `title`: `⚠️🔴 ALERT` (plus the dedupe counter, §5)
-- header `subtitle`: `aitrader: <your title>`
+- the message's `text` line: `⚠️🔴 [ALERT] <your title>` (plus the dedupe
+  counter, §5). This is what a phone notification shows, and it is the **only**
+  place severity and title appear.
+- **the card has no header, since CG-87 (owner decision, 2026-12-11).** It used to
+  carry `⚠️🔴 ALERT` and `aitrader: <your title>`, repeating the text line above
+  it, and the `aitrader:` repeated the `[<app>]` your title leads with.
 - widgets, in order and only when non-empty: `body` as a `textParagraph`; `action`
   as a `decoratedText` with `topLabel: "What to do"` and the text **bolded**;
-  `timestamp` as an italic line
+  `link` as a one-button `buttonList` (`openLink`); `timestamp` as an italic
+  `11 Dec 2026 13:45 UTC`
 - `cardId` is your `dedupe_key`, falling back to the literal `"notification"`
-- if `body`, `action` and `timestamp` are all empty, the card falls back to a
-  single paragraph containing the title — a card is never rendered empty
+- if `body`, `action`, `link` and `timestamp` are all empty, **no card is sent**:
+  the message is the text line alone
 
-**`info` → plain text, no card.** `ℹ️ [INFO] <title>` plus `\n<body>` — all of it
-in the envelope's single 4000-char text field, which is why this severity alone
-carries a *combined* title+body limit (§11).
+`body` and `action` are inserted into card HTML as you send them. Escape `&` and
+`<` yourself, as the gateway does in its own dead-man cards.
 
-> **Two fields are silently dropped on `info`:** `action` and `timestamp` are
-> **not rendered at all** on the plain-text path. If the "what to do" line
-> matters, send `warning` — it is a card and costs you nothing but the quiet
-> route, which is the same space `info` uses.
+**`info` → plain text, no card.** In order, one per line and only when non-empty:
+
+```
+ℹ️ [INFO] <title>
+<body>
+*What to do:* <action>
+<url|label>
+```
+
+All of it goes in the envelope's single 4000-char text field, which is why this
+severity alone carries a *combined* limit (§11): title, body and the two extra
+lines together.
+
+> **One field is still dropped on `info`: `timestamp`.** Until CG-87 `action` was
+> dropped too. It now renders as the closing line above, so you can send `action`
+> at every severity.
 
 ---
 
@@ -203,7 +230,8 @@ carries a *combined* title+body limit (§11).
 | first one after the window | yes, carrying the count | `enqueued` → … → `delivered` |
 
 The collapsed count rides on the **next delivered** message as
-`(×N since last notice)` — in the card header and the fallback text. It is not
+`(×N since last notice)` — at the end of the title line (there is no card header
+since CG-87). It is not
 back-patched onto the first message, because one-way webhooks cannot edit an
 already-posted message (§11). On an `info` notification long enough that the
 counter will not fit, it shortens to `(×N)` or is dropped rather than the
@@ -849,7 +877,9 @@ smoke test.
 - **`info` has a combined length limit that `alert` does not.** On the `info`
   path the title and body are concatenated into one 4000-char text field, so
   **`len(title) + len(body)` must be ≤ 3989** — even though `body` alone
-  validates at 4000. Over that, the request is a **422** naming both the limit
+  validates at 4000. **Since CG-87 the `action` and `link` lines count too**,
+  each with its newline: `len("\n*What to do:* " + action)` and
+  `len("\n<" + url + "|" + label + ">")` are added to the left-hand side. Over that, the request is a **422** naming both the limit
   and the size you sent; `body`'s own 4000 limit and `title`'s own 200 are
   unchanged and still reported separately. `alert` and `warning` are unaffected
   (their body becomes a card widget, so only the short fallback line goes

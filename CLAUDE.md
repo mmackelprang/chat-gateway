@@ -809,3 +809,10 @@ different machines, not a delta.
   hard rule #1 holds. Field limits have one home, `heartbeat.py`'s `MAX_*`
   constants, quoted to consumers in `docs/integration-guide.md`. No ledger flag
   moved. Merged is not in effect until the box is rebuilt.
+- **Notify presentation, since CG-87 (2026-12-11, owner decisions).** Cards lose
+  their header (the `text` line is the one place severity and title appear);
+  `/v1/notify` gains `route` (space apart from rendering — the public
+  `route_severity`) and `link`; `action` renders on `info`. Contract has one
+  home: `docs/consumers/aitrader.md` §2–§4. No hard rule changed and no ledger
+  flag moved. The headerless card and the `buttonList` link have not been seen
+  in real Chat yet. Merged is not in effect until the box is rebuilt.

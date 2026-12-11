@@ -31,9 +31,12 @@ curl -s $GW/v1/messages -H "$AUTH" -H "$JSON" -d '{
 
 ## Notify (accept-fast, async, deduped) — `POST /v1/notify` → 202
 
-The gateway renders by severity (`alert` → loud card with the `action`
-prominent; `warning` → mild card; `info` → plain text), routes by your app's
-`routes:` config, enqueues, and owns retries (backoff 0s/30s/2m/10m/1h, then
+The gateway renders by severity (`alert` → `⚠️🔴 [ALERT] <title>` line plus a
+headerless card with the body, the `action` prominent and an optional `link`
+button; `warning` → the same with 🟠; `info` → plain text, with `action` and
+`link` as closing lines), routes by your app's `routes:` config — or by the
+optional `route` field, which picks the space while `severity` keeps picking the
+rendering (CG-87) — enqueues, and owns retries (backoff 0s/30s/2m/10m/1h, then
 `failed` in the log). Identical `(source, dedupe_key)` within the window
 (default 1h) collapses: one delivered message; the collapsed count rides on
 the next delivery ("×N since last notice") — **when there is room for it.** The
@@ -53,7 +56,19 @@ curl -s $GW/v1/notify -H "$AUTH" -H "$JSON" -d '{
   "dedupe_key": "halt-drawdown",
   "thread_key": "run-2026-07-24"}'
 # -> {"status":"enqueued","id":17,"occurrences":1}   (or {"status":"deduped",...})
+
+# The quiet all-clear for that alert: rendered info, delivered through the
+# alert route, so it lands in the alert's own thread without a loud card.
+curl -s $GW/v1/notify -H "$AUTH" -H "$JSON" -d '{
+  "severity": "info", "route": "alert",
+  "title": "HALT cleared: breaker re-armed",
+  "action": "nothing.",
+  "link": {"url": "https://app.example/guardrails", "label": "guardrails"},
+  "thread_key": "run-2026-07-24"}'
 ```
+
+Field limits, the exact rendering and the `info` length rule have one home:
+[the aitrader consumer doc, §2 and §4](consumers/aitrader.md).
 
 ## Dead-man heartbeat — `POST /v1/heartbeat`
 

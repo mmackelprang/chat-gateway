@@ -6,9 +6,15 @@ carries no consumer semantics (hard rule #2 of the aitrader contract: what a
 HALT means stays the consumer's problem). Severity only controls routing and
 how loud the rendering is:
 
-  alert   -> card with ⚠️🔴 header, prominent "What to do" section
-  warning -> card with 🟠 header
-  info    -> plain text (no card)
+  alert   -> `⚠️🔴 [ALERT] <title>` text line + a headerless card (body,
+             "What to do", link button, timestamp)
+  warning -> the same with 🟠
+  info    -> plain text (no card): title line, body, `*What to do:*` line,
+             `<url|label>` line
+
+The card has no header since CG-87 (owner decision 2026-12-11): it repeated
+the severity and title the text line already shows. Where a notification is
+DELIVERED is `route` if given, else `severity` — see `service.notify`.
 
 That last row costs `info` a budget the others do not pay: its title AND body
 share the envelope's single plain-text field, so the two together must fit
@@ -28,6 +34,7 @@ from __future__ import annotations
 import datetime as dt
 import threading
 from typing import Callable
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -78,14 +85,53 @@ def info_max_combined_length() -> int:
     return TEXT_MAX - len(severity_prefix("info")) - len(INFO_BODY_SEPARATOR)
 
 
+#: Characters that would break Chat's plain-text `<url|label>` link syntax.
+_LINK_FORBIDDEN = set("|<>")
+
+
+class NotifyLink(BaseModel):
+    """One link, rendered per severity: a card button, or `<url|label>` on info.
+
+    Transport, not schema (hard rule #1): the gateway never reads what the URL
+    points at, only refuses what would break the two renderings or is not a
+    web address. http/https only, so a `javascript:` URL can never become a
+    button.
+    """
+    url: str = Field(min_length=1, max_length=2000)
+    label: str = Field(min_length=1, max_length=60)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        parts = urlsplit(v)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("link.url must be an absolute http or https URL")
+        if any(c.isspace() or c in _LINK_FORBIDDEN for c in v):
+            raise ValueError("link.url must not contain whitespace or any of | < >")
+        return v
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, v: str) -> str:
+        if any(c in _LINK_FORBIDDEN or c in "\r\n" for c in v):
+            raise ValueError("link.label must not contain a newline or any of | < >")
+        return v
+
+
 class Notification(BaseModel):
     source: str | None = Field(default=None,
                                description="informational; the authenticated app is authoritative")
     severity: str
+    route: str | None = Field(
+        default=None,
+        description="which registry route (space) to deliver through; defaults to `severity`. "
+                    "`severity` still picks the rendering (CG-87)")
     title: str = Field(min_length=1, max_length=200)
     body: str = Field(default="", max_length=4000)
     action: str = Field(default="", max_length=200,
-                        description="one-line 'what to do' — rendered prominently on alerts")
+                        description="one-line 'what to do' — a card line on alert/warning, "
+                                    "a closing line on info")
+    link: NotifyLink | None = None
     dedupe_key: str | None = Field(default=None, max_length=128)
     thread_key: str | None = Field(default=None, max_length=128)
     timestamp: dt.datetime | None = None
@@ -95,6 +141,13 @@ class Notification(BaseModel):
     def _sev(cls, v: str) -> str:
         if v not in SEVERITIES:
             raise ValueError(f"severity must be one of {SEVERITIES}")
+        return v
+
+    @field_validator("route")
+    @classmethod
+    def _route(cls, v: str | None) -> str | None:
+        if v is not None and v not in SEVERITIES:
+            raise ValueError(f"route must be one of {SEVERITIES}")
         return v
 
     @model_validator(mode="after")
@@ -124,19 +177,48 @@ class Notification(BaseModel):
         if self.severity != "info":
             return self
         limit = info_max_combined_length()
-        size = len(self.title) + len(self.body)
+        # Since CG-87 the action and link lines share the same field, so they
+        # count, separators included. With no action and no link this is the
+        # CG-30 arithmetic exactly.
+        extras = sum(len(INFO_BODY_SEPARATOR) + len(line) for line in info_extra_lines(self))
+        size = len(self.title) + len(self.body) + extras
         if size > limit:
-            # Names the offending field pair, the size and the limit, so a
-            # caller can act without bisecting — and never quotes the content
-            # itself (the gateway's error paths name identities, not payloads).
+            # Names the offending fields, the size and the limit, so a caller
+            # can act without bisecting — and never quotes the content itself
+            # (the gateway's error paths name identities, not payloads).
             raise ValueError(
-                f"severity 'info' renders title and body as one plain-text message, "
-                f"which the transport caps at {TEXT_MAX} characters: "
-                f"len(title) + len(body) is {size}, limit is {limit}. "
-                f"Shorten the body, or send 'warning'/'alert', whose body becomes "
-                f"a card widget instead."
+                f"severity 'info' renders title, body, action and link as one "
+                f"plain-text message, which the transport caps at {TEXT_MAX} "
+                f"characters: len(title) + len(body) + the action and link lines "
+                f"is {size}, limit is {limit}. Shorten the body, or send "
+                f"'warning'/'alert', whose body becomes a card widget instead."
             )
         return self
+
+
+def info_extra_lines(n: Notification) -> list[str]:
+    """The lines info appends after the body: `action`, then `link` (CG-87).
+
+    One construction, used by the length check above and by `render`, so the
+    two cannot drift apart. `*bold*` and `<url|label>` are Chat's plain-text
+    formatting.
+    """
+    lines = []
+    if n.action:
+        lines.append(f"*What to do:* {n.action}")
+    if n.link:
+        lines.append(f"<{n.link.url}|{n.link.label}>")
+    return lines
+
+
+def format_timestamp(ts: dt.datetime) -> str:
+    """`11 Dec 2026 13:45 UTC`: short, and naming its zone (CG-87).
+
+    Converted to UTC so the zone named is always the zone shown; a naive value
+    is read as UTC, which is what the field always meant.
+    """
+    utc = ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts.astimezone(dt.timezone.utc)
+    return f"{utc.day} {utc:%b %Y %H:%M} UTC"
 
 
 def dedupe_counter(occurrences: int, room: int | None = None) -> str:
@@ -194,13 +276,13 @@ def render(n: Notification, app_id: str, occurrences: int = 1) -> OutboundMessag
     — and why the dedupe counter is fitted into whatever that leaves rather
     than appended unconditionally (`dedupe_counter`, CG-32).
     """
-    emoji = SEVERITY_EMOJI[n.severity]
     if n.severity == "info":
         # Split at the seam the counter goes into, and derive its room from the
         # very strings that are about to be concatenated — so the allowance and
         # the emitted message cannot drift apart.
         head = f"{severity_prefix(n.severity)}{n.title}"
-        tail = f"{INFO_BODY_SEPARATOR}{n.body}" if n.body else ""
+        lines = ([n.body] if n.body else []) + info_extra_lines(n)
+        tail = "".join(f"{INFO_BODY_SEPARATOR}{line}" for line in lines)
         counter = dedupe_counter(occurrences, room=TEXT_MAX - len(head) - len(tail))
         return OutboundMessage(identity="-", text=f"{head}{counter}{tail}",
                                thread_key=n.thread_key)
@@ -210,19 +292,27 @@ def render(n: Notification, app_id: str, occurrences: int = 1) -> OutboundMessag
     counter = dedupe_counter(occurrences)
     text = f"{severity_prefix(n.severity)}{n.title}{counter}"
 
+    # CG-87 (owner decision 2026-12-11): NO card header. Chat shows `text` above
+    # the card, and `text` already carries the severity, the title and the
+    # counter; the header repeated the first two and its `<app_id>:` subtitle
+    # repeated the `[<app>]` the title leads with. `app_id` is therefore unused
+    # here now, and kept in the signature so no caller changes.
     widgets: list[dict] = []
     if n.body:
         widgets.append({"textParagraph": {"text": n.body}})
     if n.action:
         widgets.append({"decoratedText": {"topLabel": "What to do", "text": f"<b>{n.action}</b>"}})
+    if n.link:
+        widgets.append({"buttonList": {"buttons": [{
+            "text": n.link.label, "onClick": {"openLink": {"url": n.link.url}}}]}})
     if n.timestamp:
-        widgets.append({"textParagraph": {"text": f"<i>at {n.timestamp.isoformat()}</i>"}})
+        widgets.append({"textParagraph": {"text": f"<i>{format_timestamp(n.timestamp)}</i>"}})
+    if not widgets:
+        # A card holding only the title would just repeat the text line.
+        return OutboundMessage(identity="-", text=text, thread_key=n.thread_key)
     card = {
         "cardId": n.dedupe_key or "notification",
-        "card": {
-            "header": {"title": f"{emoji} {n.severity.upper()}{counter}", "subtitle": f"{app_id}: {n.title}"},
-            "sections": [{"widgets": widgets or [{"textParagraph": {"text": n.title}}]}],
-        },
+        "card": {"sections": [{"widgets": widgets}]},
     }
     return OutboundMessage(identity="-", text=text, cards=[card], thread_key=n.thread_key)
 
