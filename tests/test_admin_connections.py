@@ -90,7 +90,7 @@ class FakeChatApp:
         return None
 
 
-def _build(tmp_path, monkeypatch, *, with_app=True, checks=0):
+def _build(tmp_path, monkeypatch, *, with_app=True, checks=0, process_env=frozenset()):
     monkeypatch.setenv("CHAT_GATEWAY_ADMIN_KEY", ADMIN)
     monkeypatch.setenv("ADM_K1", "cgk_tenant_one")
     monkeypatch.setenv("ADM_W1", "https://x.example/hook")
@@ -98,7 +98,8 @@ def _build(tmp_path, monkeypatch, *, with_app=True, checks=0):
     p.write_text(TEXT, encoding="utf-8")
     holder = RegistryHolder(load_registry(p))
     secrets = ManagedSecrets(tmp_path / "state" / "managed.env",
-                             process_env_names=frozenset({"CHAT_GATEWAY_ADMIN_KEY"}),
+                             process_env_names=frozenset({"CHAT_GATEWAY_ADMIN_KEY",
+                                                          *process_env}),
                              environ=os.environ)
     audit_path = tmp_path / "state" / "admin_audit.jsonl"
     wiring = AdminWiring(store=RegistryStore(p, holder, secrets), secrets=secrets,
@@ -611,3 +612,142 @@ def test_connect_does_not_reuse_held_or_foreign_identities(tmp_path, monkeypatch
     assert reg.apps["a1"].identities == ["i1", "ia", "a1-new-room"]
     assert reg.apps["other"].identities == ["a1-held"]
     assert not any("b9-new-room" in a.identities for a in reg.apps.values())
+
+
+# -- disconnect (Task 5) -------------------------------------------------------
+def _disconnect(client, **body):
+    return client.post("/admin/api/disconnect", headers=AUTH, json=body)
+
+
+def test_disconnect_requires_typed_confirm(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    for confirm in ("", "locked", "A1"):
+        r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id=confirm)
+        assert r.status_code == 428, r.text
+        assert r.json()["category"] == "refused: confirmation required"
+    assert (tmp_path / "registry.yaml").read_bytes() == before
+
+
+def test_disconnect_request_checks(gw):
+    client, *_ = gw
+    cases = [
+        ({"app_id": "Bad_Id", "space": "spaces/OLD1", "confirm_app_id": "Bad_Id"}, 422, None),
+        ({"app_id": "ghost", "space": "spaces/OLD1", "confirm_app_id": "ghost"}, 404, None),
+        ({"app_id": "a1", "space": HOOK, "confirm_app_id": "a1"}, 422, None),
+        ({"app_id": "a1", "space": "spaces/../x", "confirm_app_id": "a1"}, 422, None),
+        ({"app_id": "a1", "space": "spaces/NEW1", "confirm_app_id": "a1"}, 404,
+         "refused: not connected"),
+    ]
+    for body, status, category in cases:
+        r = _disconnect(client, **body)
+        assert r.status_code == status, (body, r.text)
+        if category:
+            assert r.json()["category"] == category
+        assert "KEYSECRET123" not in r.text and "spaces/../x" not in r.text
+
+
+def test_disconnect_drops_grants_and_routes(tmp_path, monkeypatch):
+    client, _, _, audit_path = _build(tmp_path, monkeypatch)
+    r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1",
+                    delete_unheld_identities=False)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"app_id": "a1", "space": "spaces/OLD1", "removed": ["i1"],
+                        "deleted": [], "kept": []}
+    reg = _reg(tmp_path)  # the written file loads
+    assert reg.apps["a1"].identities == ["ia"]
+    assert reg.apps["a1"].routes == {}
+    assert reg.apps["a1"].allow_inbound is False
+    assert "i1" in reg.identities  # not asked to delete: kept, un-granted
+    assert reg.apps["locked"].identities == ["il"]
+    audit = audit_path.read_text(encoding="utf-8")
+    assert '"connection_removed"' in audit and "x.example" not in audit
+
+
+def test_disconnect_deletes_unheld_identity_and_managed_secret(tmp_path, monkeypatch):
+    client, _, _, audit_path = _build(tmp_path, monkeypatch)
+    r = _connect(client, app_id="a1", sender="webhook", webhook_url=HOOK, display="d",
+                 severities=["alert"])
+    assert r.status_code == 201, r.text
+    assert HOOK in _managed(tmp_path)
+    r = _disconnect(client, app_id="a1", space="spaces/HOOKSP", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"app_id": "a1", "space": "spaces/HOOKSP", "removed": ["a1-hooksp"],
+                        "deleted": ["a1-hooksp"], "kept": []}
+    reg = _reg(tmp_path)
+    assert "a1-hooksp" not in reg.identities
+    assert reg.apps["a1"].identities == ["i1", "ia"]
+    assert reg.apps["a1"].routes == {"default": "i1"}
+    assert HOOK not in _managed(tmp_path)
+    assert "GOOGLE_CHAT_WEBHOOK_URL__A1_HOOKSP" not in os.environ
+    for text in (r.text, audit_path.read_text(encoding="utf-8")):
+        assert "KEYSECRET123" not in text and "TOKSECRET456" not in text
+
+
+def test_disconnect_keeps_identity_another_app_holds(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    monkeypatch.setenv("ADM_KO", "cgk_other")
+    _hand_edit(client, tmp_path, "", "  other:\n    key_env: ADM_KO\n    identities: [i1]\n"
+                                     "    allow_inbound: false\n")
+    r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json()["removed"] == ["i1"]
+    assert r.json()["deleted"] == [] and r.json()["kept"] == []
+    reg = _reg(tmp_path)
+    assert "i1" in reg.identities
+    assert reg.apps["other"].identities == ["i1"]
+    assert reg.apps["a1"].identities == ["ia"]
+
+
+def test_disconnect_keeps_identity_whose_secret_is_process_env(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, process_env={"ADM_W1"})
+    r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"app_id": "a1", "space": "spaces/OLD1", "removed": ["i1"],
+                        "deleted": [], "kept": ["i1"]}
+    reg = _reg(tmp_path)
+    assert "i1" in reg.identities  # kept, but no longer granted
+    assert "i1" not in reg.apps["a1"].identities
+    assert os.environ["ADM_W1"] == "https://x.example/hook"
+
+
+def test_disconnect_locked_app_403(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    r = _disconnect(client, app_id="locked", space="spaces/LOCKED", confirm_app_id="locked")
+    assert r.status_code == 403, r.text
+    assert "registry file edit" in r.json()["detail"]
+    assert (tmp_path / "registry.yaml").read_bytes() == before
+
+
+def test_disconnect_strands_alerts_428_then_200(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, checks=1)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    body = {"app_id": "a1", "space": "spaces/OLD1", "confirm_app_id": "a1"}
+    r = _disconnect(client, **body)
+    assert r.status_code == 428, r.text
+    assert r.json()["category"] == "confirm: stranded alerts"
+    assert r.json()["reasons"] == ["1 dead-man checks"]
+    assert (tmp_path / "registry.yaml").read_bytes() == before
+    r2 = _disconnect(client, **body, confirm_stranded_alerts=True)
+    assert r2.status_code == 200, r2.text
+    assert _reg(tmp_path).apps["a1"].routes == {}
+
+
+def test_disconnect_two_identities_in_one_room_removes_both(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    text = (TEXT.replace("apps:\n", "  ia2:\n    display: da2\n    mode: app\n"
+                                    "    space: spaces/ROOMA\napps:\n")
+                .replace("identities: [i1, ia]", "identities: [ia, i1, ia2]")
+                .replace("      default: i1\n", "      default: i1\n      info: ia2\n"
+                                                "      alert: ia\n"))
+    (tmp_path / "registry.yaml").write_text(text, encoding="utf-8")
+    assert client.post("/admin/api/reload", headers=AUTH).status_code == 200
+    r = _disconnect(client, app_id="a1", space="spaces/ROOMA", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"app_id": "a1", "space": "spaces/ROOMA", "removed": ["ia", "ia2"],
+                        "deleted": ["ia", "ia2"], "kept": []}
+    reg = _reg(tmp_path)
+    assert reg.apps["a1"].identities == ["i1"]
+    assert reg.apps["a1"].routes == {"default": "i1"}
+    assert "ia" not in reg.identities and "ia2" not in reg.identities

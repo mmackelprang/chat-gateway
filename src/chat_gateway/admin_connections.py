@@ -25,7 +25,7 @@ from .connections import SPACE_RE, console_test_text, identity_name_for, room_sl
 from .envelope import OutboundMessage
 from .errors import describe_exception
 from .registry import SEVERITIES, RegistryError
-from .registry_store import StoreError, category_for
+from .registry_store import StoreError, category_for, flow_seq
 
 NO_SERVICE_ACCOUNT = ("the gateway has no service account (GOOGLE_APPLICATION_CREDENTIALS "
                       "is not set), so it cannot act as the Chat Gateway app — the webhook "
@@ -64,6 +64,14 @@ class ConnectIn(_Guarded):
     callback_url: str | None = None
     allowed_users: list[str] | None = None
     unreachable_message: str | None = None
+    confirm_app_id: str = ""
+    confirm_stranded_alerts: bool = False
+
+
+class DisconnectIn(_Guarded):
+    app_id: str = ""
+    space: str = ""             # spaces/<id>; never echoed (it may be a pasted URL)
+    delete_unheld_identities: bool = True
     confirm_app_id: str = ""
     confirm_stranded_alerts: bool = False
 
@@ -334,3 +342,104 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
             out.update({"key": key, "key_env": key_env,
                         "shadows_env_file": key_env in ctx.secrets.hand_env_names})
         return out
+
+    @router.post("/api/disconnect")
+    def disconnect(body: DisconnectIn, client: str = Depends(ctx.require_admin)):
+        """One atomic disconnect (spec §5.6, C6): un-grant every identity of
+        the app homed in the room, drop the routes to them and, when asked,
+        delete the ones no other app holds with their managed secrets, in ONE
+        `run()`."""
+        app_id = body.app_id
+        ctx.check_id(app_id, "app")
+        if app_id not in registry.apps:
+            raise HTTPException(404, f"unknown app {app_id!r}")
+        # Names the field, never the value: it may be a pasted webhook URL.
+        if not SPACE_RE.match(body.space):
+            raise ctx.refuse(422, "field 'space' is not a Chat room id")
+        if body.confirm_app_id != app_id:
+            raise ctx.refuse(428, "disconnecting an app from a room requires typing the app "
+                                  "id to confirm")
+        space = body.space
+        # Filled inside `mutate`, under the lock: `RegistryStore.apply` reads its
+        # `secrets` argument only after `mutate` returns, so which secrets go is
+        # judged against the same registry as which identities go.
+        secret_changes: dict[str, str | None] = {}
+        out: dict[str, list[str]] = {}
+        fields: list[str] = []
+
+        def mutate(tree):
+            target = _node(tree, "apps", app_id, "app")
+            identities = _section(tree, "identities")
+            reg = registry.current
+            live = reg.apps.get(app_id)
+            if live is None:
+                raise StoreError(404, f"unknown app {app_id!r}")
+            if live.inbound_locked:
+                raise StoreError(403, f"app {app_id!r} is inbound_locked: changing its "
+                                      "identities is a registry file edit, not a console "
+                                      "action. " + RULE_6)
+            removed = [n for n in live.identities
+                       if (i := reg.identities.get(n)) is not None and i.space == space]
+            if not removed:
+                raise StoreError(404, f"app {app_id!r} has no sender in {space}",
+                                 "refused: not connected")
+            remaining = [n for n in live.identities if n not in removed]
+            routes = {sev: n for sev, n in live.routes.items() if n not in removed}
+            ctx.guard_stranded(app_id, live.routes, routes, body.confirm_stranded_alerts)
+
+            held_elsewhere = {n for a in reg.apps.values() if a.app_id != app_id
+                              for n in a.identities}
+            deleted: list[str] = []
+            kept: list[str] = []
+            if body.delete_unheld_identities:
+                for n in removed:
+                    if n in held_elsewhere:
+                        continue
+                    env = reg.identities[n].webhook_url_env
+                    if env and ctx.secrets.blocked(env):
+                        # The process environment overrides managed.env at
+                        # boot: the URL cannot be removed from here, so the
+                        # identity stays (un-granted) and the answer says so.
+                        kept.append(n)
+                    else:
+                        deleted.append(n)
+            for n in deleted:
+                env = reg.identities[n].webhook_url_env
+                # A hand-edited registry can share one variable between
+                # identities; never pull it from under one that stays.
+                shared = any(i.webhook_url_env == env for i in reg.identities.values()
+                             if i.name not in deleted)
+                if env and not shared and ctx.secrets.source_of(env) == "managed":
+                    secret_changes[env] = None
+
+            # A narrowing write: neither guard can fire, and both run as in
+            # every console write (hard rules #6, #7).
+            narrowed = AppFields(identities=remaining, routes=routes,
+                                 allow_inbound=live.allow_inbound,
+                                 allowed_users=list(live.allowed_users))
+            ctx.guard_inbound(live, narrowed, app_id)
+            after_apps, after_spaces = ctx.after_app(app_id, narrowed)
+            for n in deleted:
+                after_spaces.pop(n, None)
+            ctx.guard_locked_spaces((after_apps, after_spaces), {app_id})
+
+            # In place, so comments and hand-only keys on the app survive.
+            target["identities"] = flow_seq(remaining)
+            fields.append("identities")
+            node = target.get("routes")
+            if routes != live.routes and node is not None:
+                for sev in [s for s in node if node[s] in removed]:
+                    del node[sev]
+                if not node:
+                    target.pop("routes")
+                fields.append("routes")
+            for n in deleted:
+                identities.pop(n, None)
+            out.update(removed=sorted(removed), deleted=sorted(deleted), kept=sorted(kept))
+
+        ctx.run(mutate, secret_changes, sha=body.registry_sha256)
+        # Names and ids only, never a value (hard rule #2).
+        ctx.audit.record("connection_removed", app_id,
+                         [*fields, *(f"identity_removed:{n}" for n in out["removed"]),
+                          *(f"identity_deleted:{n}" for n in out["deleted"])], client=client)
+        return {"app_id": app_id, "space": space, **out}
