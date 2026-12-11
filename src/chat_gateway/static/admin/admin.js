@@ -739,6 +739,10 @@ async function verifyRow(identity, out, btn) {
     const r = await api("POST", "/admin/api/verify", { identity });
     if (r.in_room) showRow(out, "ok", "The Chat Gateway app is in " + (r.display_name || roomName(i.space)));
     else showRow(out, "error", "Not in this room — add it in Google Chat");
+    // §4.5: Verify refreshed the server's discovery cache; re-read it so the
+    // row state ("no longer in this room") agrees with this result. The
+    // result line survives the repaint through rowResults.
+    loadRooms(false);
   } catch (e) {
     if (e.status === 401) fail(e); else showRow(out, "error", explain(e));
   } finally { if (btn && btn.isConnected) btn.disabled = false; }

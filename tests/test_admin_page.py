@@ -616,3 +616,20 @@ def test_row_actions_wrap_on_a_phone():
     css = (STATIC / "admin.css").read_text(encoding="utf-8")
     phone = css[css.index("@media (max-width: 720px)"):]
     assert ".c-actions" in phone
+
+
+def test_result_line_stays_in_the_accessibility_tree_when_empty():
+    """Review fix: a role=status line that is display:none until filled is out of
+    the accessibility tree, so screen readers often never announce the result."""
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    for m in re.finditer(r"\.c-result:empty\s*\{([^}]*)\}", css):
+        assert "display:none" not in m.group(1).replace(" ", "")
+    assert re.search(r"\.c-result:empty\s*\{", css)
+
+
+def test_successful_verify_rereads_discovery():
+    """Spec §4.5: Verify refreshes the server's discovery cache, so the page
+    re-reads /rooms after a 200 and the row state repaints to agree."""
+    fn = _fn(_js(), "async function verifyRow(")
+    ok = fn.index('"/admin/api/verify"')
+    assert "loadRooms(false)" in fn[ok:fn.index("catch (e)")]

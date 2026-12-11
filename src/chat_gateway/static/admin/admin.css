@@ -148,7 +148,8 @@ table.plain { font-size:.9em; }
 .c-room .muted { display:block; }
 .c-actions { display:flex; gap:.4rem; align-items:center; justify-content:flex-end; flex-wrap:wrap; }
 .c-state, .c-result { grid-column:1 / -1; margin:0 0 .25rem; font-size:.9em; }
-.c-result:empty { display:none; }
+/* never display:none: the role=status line must already be in the accessibility tree when its text arrives */
+.c-result:empty { margin:0; min-height:0; }
 .replies { margin:.4rem 0 0; }
 details.rowmenu { position:relative; }
 details.rowmenu summary { list-style:none; cursor:pointer; padding:.4rem .6rem; border:1px solid var(--line); border-radius:6px; background:var(--card); }
