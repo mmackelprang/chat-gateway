@@ -479,7 +479,8 @@ def test_read_app_fields_keeps_the_ordered_identities_rule_and_the_put_body():
                 "allowed_users:", 'unreachable_message: readOptional(form, "unreachable_message")'):
         assert key in fn, key
     save = _fn(js, "function appInspector(")
-    assert 'withInboundConfirm(appId, (c) => write("PUT", "/admin/api/apps/" + encodeURIComponent(appId), Object.assign(readAppFields(form, a), { confirm_app_id: c })))' in save
+    # CG-93 Task 8: through putApp, which composes the inbound and stranded-alerts confirmations
+    assert "putApp(appId, readAppFields(form, a))" in save
 
 
 def test_router_parses_the_query_string():
@@ -502,7 +503,10 @@ def test_identity_and_room_inspectors_and_picker_copy():
     assert "Not granted to any app. Nothing can send as this identity" in js
     assert "?ungrant=" in js and "Consequences" in js
     fn = _fn(js, "function identityInspector(")
-    assert 'write("PUT", url, { avatar: pending })' in fn and '"/admin/api/identities/" + encodeURIComponent(name)' in fn
+    # CG-93 Task 8: the avatar card is shared with the room editor
+    assert 'write("PUT", url, { avatar: pending })' in _fn(js, "function identityAvatarCard(")
+    assert '"/admin/api/identities/" + encodeURIComponent(name)' in _fn(js, "function identityNameRow(")
+    assert "identityNameRow(" in fn and "identityAvatarCard(" in fn
     assert "Delete identity" in js or "deleteIdentity(" in fn
 
 
@@ -700,7 +704,9 @@ def test_stranded_alerts_needs_a_tick():
     tick = _fn(js, "async function tickConfirm(")
     assert 'type: "checkbox"' in tick and "verbBtn.disabled = !box.checked" in tick
     fn = _fn(js, "function connectFlow(")
-    assert '"confirm: stranded alerts"' in fn and "tickConfirm(" in fn
+    # CG-93 Task 8: the dialog is shared (strandedConfirm), not forked
+    assert "e.category === STRANDED" in fn and "strandedConfirm(" in fn
+    assert "tickConfirm(" in _fn(js, "function strandedConfirm(")
     assert "confirm_stranded_alerts = true" in fn
 
 
@@ -732,3 +738,97 @@ def test_a_submit_that_returns_after_leaving_never_paints_or_drops_a_key():
     # no confirm dialog over another page, and nothing sent after leaving mid-check
     assert "if (connectDraft !== d) throw e;" in sub
     assert sub.index("if (connectDraft !== d) return;") < post
+
+
+# --- CG-93 Task 8: the room editor and Disconnect -----------------------------
+
+def test_room_editor_has_two_saves():
+    """Spec §4.4, C10: one Save per section, each ONE existing endpoint call —
+    severities through PUT /api/apps/<id>, the sender through
+    PUT /api/identities/<name>. Never a chained write."""
+    js = _js()
+    assert "The room editor is not built yet." not in js  # Task 6's placeholder is gone
+    ed = _fn(js, "function connectionEditor(")
+    # severities: the shared move semantics, saved through the one stranded-aware PUT
+    assert "severityChoices(" in ed and "severityChoices(" in _fn(js, "function connectFlow(")
+    assert "putApp(appId, {" in ed and '"Save severities"' in ed
+    for key in ("identities: a.identities.slice()", "routes: routesAfter()", "allow_inbound: a.allow_inbound", "allowed_users:"):
+        assert key in ed, key
+    assert "callback_url" not in ed and "unreachable_message" not in ed  # omitted = unchanged
+    # C8: a newly checked severity routes to the first identity in the room by name
+    assert "names.slice().sort()" in ed
+    # sender: the CG-92 pieces, each its own save
+    assert "identityNameRow(" in ed and "identityAvatarCard(" in ed
+    assert "identityNameRow(" in _fn(js, "function identityInspector(") and "identityAvatarCard(" in _fn(js, "function identityInspector(")
+    assert 'write("PUT", url, { display: input.value.trim() })' in _fn(js, "function identityNameRow(")
+    assert 'write("PUT", url, { avatar: pending })' in _fn(js, "function identityAvatarCard(")
+    # replies: one line linking to the app's settings
+    assert "repliesLine(appId, a)" in ed and 'hrefFor("app", appId)' in ed
+    # the editor itself never writes the disconnect; it opens the dialog
+    assert '"/admin/api/disconnect"' not in ed and "disconnectDialog(appId, space)" in ed
+    # locked: severities stay editable, Disconnect is disabled with the reason
+    assert "disabled: !!a.inbound_locked" in ed and "FILE_EDIT" in ed
+    # the draft is page memory only and is dropped when the route leaves
+    assert 'if (name !== "connection") editorDraft = null;' in _fn(js, "function render(")
+
+
+def test_webhook_sender_copy_says_chat_is_unchanged():
+    js = _js()
+    ed = _fn(js, "function connectionEditor(")
+    assert "WEBHOOK_SENDER_NOTE" in ed and "CHAT_APP_SENDER_NOTE" in ed
+    assert ('const WEBHOOK_SENDER_NOTE = "The display name and avatar recorded here do not change what Chat shows — '
+            'those are fixed in the webhook\'s own dialog in Google Chat. Only Replace webhook… changes the sender Chat shows.";') in js
+    assert 'const CHAT_APP_SENDER_NOTE = "Sent as the Chat Gateway app; its name and icon are set in Google Cloud, not here.";' in js
+    assert 'hrefFor("replace", n)' in ed and "replaceReasonFor(n)" in ed
+    assert "replaceReasonFor(name)" in _fn(js, "function identityInspector(")
+
+
+def test_disconnect_uses_the_atomic_endpoint():
+    """Spec §4.4, C6, C9: one POST /admin/api/disconnect after a typed confirm
+    naming the severities left without a route; never PUT-then-DELETE."""
+    js = _js()
+    fn = _fn(js, "async function disconnectDialog(")
+    assert js.count('"/admin/api/disconnect"') == 1 and '"/admin/api/disconnect"' in fn
+    assert "/delete" not in fn and '"PUT"' not in fn
+    assert "typedConfirm(" in fn and "expected: appId" in fn
+    for key in ("app_id: appId", "space", "delete_unheld_identities: del", "confirm_app_id: typed", "confirm_stranded_alerts: ack"):
+        assert key in fn, key
+    assert "withStrandedConfirm(" in fn
+    # the intro names what is left without a route; the C9 warning is computed from state
+    assert "left without a route" in fn and "heartbeat_checks" in fn
+    assert "their alerts would have nowhere to go and /healthz would report alerts_undeliverable" in fn
+    # the unheld-identity checkbox, default checked, only when one exists
+    assert 'type: "checkbox", checked: true' in fn and "unheld.length" in fn
+    assert "The Chat Gateway app stays in the room; remove it in Google Chat if nothing else posts there." in fn
+    # success: back home with a notice naming removed / deleted / kept
+    assert 'hrefFor("connections")' in fn
+    for word in ("r.removed", "r.deleted", "r.kept"):
+        assert word in fn, word
+    assert "its webhook URL is set in the gateway's process environment — remove it there" in fn
+    # the typed confirm grew an optional extra block (the checkbox), nothing else
+    assert "extra" in _fn(js, "async function typedConfirm(")
+    # reachable from the room row's menu, disabled for a locked app
+    line = _fn(js, "function senderLine(")
+    assert '"Disconnect…"' in line and "disconnectDialog(appId, row.space)" in line
+    assert 'case "refused: not connected"' in _fn(js, "function explain(")
+
+
+def test_app_inspector_handles_stranded_alerts():
+    """C9: every PUT that can 428 `confirm: stranded alerts` goes through one
+    helper — the tick dialog, then the same body with the acknowledgement —
+    composed with the inbound typed confirm."""
+    js = _js()
+    put = _fn(js, "function putApp(")
+    assert "withInboundConfirm(appId, (c) => withStrandedConfirm(appId, (ack) =>" in put
+    assert '"/admin/api/apps/" + encodeURIComponent(appId)' in put
+    assert "confirm_app_id: c, confirm_stranded_alerts: ack" in put
+    assert js.count('write("PUT", "/admin/api/apps/"') == 1  # the one PUT site
+    assert "putApp(appId, readAppFields(form, a))" in _fn(js, "function appInspector(")
+    ws = _fn(js, "async function withStrandedConfirm(")
+    assert "e.category !== STRANDED" in ws and "strandedConfirm(" in ws and "send(true)" in ws
+    assert 'const STRANDED = "confirm: stranded alerts";' in js
+    assert "tickConfirm(" in _fn(js, "function strandedConfirm(")
+    # the inbound helper never answers a stranded 428 with a typed id
+    assert "e.category === STRANDED" in _fn(js, "async function withInboundConfirm(")
+    # the connect flow reuses the same dialog rather than forking it
+    assert "strandedConfirm(" in _fn(js, "function connectFlow(") and js.count("tickConfirm(") == 2  # definition + strandedConfirm

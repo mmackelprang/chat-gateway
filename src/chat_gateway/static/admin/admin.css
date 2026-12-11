@@ -155,7 +155,7 @@ details.rowmenu { position:relative; }
 details.rowmenu summary { list-style:none; cursor:pointer; padding:.4rem .6rem; border:1px solid var(--line); border-radius:6px; background:var(--card); }
 details.rowmenu summary::-webkit-details-marker { display:none; }
 details.rowmenu summary:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
-details.rowmenu > div { position:absolute; right:0; z-index:5; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:.4rem .6rem; white-space:nowrap; }
+details.rowmenu > div { position:absolute; right:0; z-index:5; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:.4rem .6rem; white-space:nowrap; display:flex; flex-direction:column; align-items:flex-start; gap:.4rem; }
 .ready-section { margin:1.25rem 0; }
 .ready-section h3 { font-size:.95rem; margin:0 0 .25rem; }
 ul.ready { list-style:none; padding:0; margin:.25rem 0; }

@@ -19,6 +19,7 @@ const RULE_6 = "Hard rule #6: inbound crosses to a consumer only by that consume
 // Handed to the operator to paste into Chat: the page never loads an image from GitHub (CSP img-src 'self').
 const AVATAR_PNG_PATTERN = "https://raw.githubusercontent.com/mmackelprang/chat-gateway/main/assets/avatars/png/<name>.png";
 const REFUSED_INTRO = "The server refused this save until you confirm:";
+const STRANDED = "confirm: stranded alerts"; // CG-93 C9: answered with a tick, never a typed id
 // The SVG namespace IDENTIFIER for the dashed avatar mark — nothing is fetched
 // from it. Spelt in two halves so the page's plain-HTTP scan keeps catching
 // real URLs instead of being taught an exception.
@@ -99,6 +100,7 @@ function explain(e) {
     case "refused: identity not held": return e.message + " — the app no longer holds this sender; use Registry › Refresh view.";
     case "refused: no chat app": return e.message + ".";
     case "refused: not a chat-app identity": return e.message + " — use Test instead.";
+    case "refused: not connected": return e.message + " — it was already disconnected; use Registry › Refresh view.";
     default: break;
   }
   switch (e.status) {
@@ -564,6 +566,8 @@ async function loadRooms(refresh) {
   const here = state ? routeFromHash().name : null;
   if (here === "connections") repaintConnections();
   else if (here === "connect" && connectRepaint) connectRepaint();
+  else if (here === "connection" && !dirty && !document.querySelector("dialog[open]")
+    && !["INPUT", "TEXTAREA"].includes((document.activeElement || {}).tagName)) repaintKeepingFocus(render); // room names; never over edits in progress
 }
 // A late discovery answer repaints the home screen; focus stays on the
 // control that held it (buttons carry a data-focus-key).
@@ -635,9 +639,12 @@ function senderLine(appId, row, n, first) {
   const verifyBtn = i.mode === "app" ? el("button", { type: "button", text: "Verify", disabled: !!reason, "data-focus-key": "verify\n" + key,
     "aria-label": "Verify " + n + " in " + where, title: reason || "Ask Google whether the Chat Gateway app is in this room, without posting",
     on: { click: () => verifyRow(n, out, verifyBtn) } }) : null;
+  const locked = !!state.apps[appId].inbound_locked;
   const menu = first && row.space ? el("details", { class: "rowmenu" },
     el("summary", { "aria-label": "More for " + where, text: "⋯" }),
-    el("div", {}, el("a", { href: hrefFor("connection", [appId, roomSegment(row.space)]), text: "Edit this room" }))) : null;
+    el("div", {}, el("a", { href: hrefFor("connection", [appId, roomSegment(row.space)]), text: "Edit this room" }),
+      el("button", { type: "button", class: "danger", text: "Disconnect…", disabled: locked, title: locked ? FILE_EDIT : null,
+        "aria-label": "Disconnect " + appId + " from " + where, on: { click: () => disconnectDialog(appId, row.space) } }))) : null; // the menu stays open: Cancel returns focus to this button
   const states = [];
   // Only a SUCCESSFUL discovery may say the app left: a failed one says nothing about membership.
   if (i.mode === "app" && row.space && rooms && rooms.available && rooms.ok && !rooms.rooms.some((r) => r.space === row.space)) {
@@ -845,6 +852,34 @@ function newConnectDraft(hash, query) {
   }
   if (space && SPACE_ID.test(space) && !verifyUnavailable()) { d.sender = "app"; d.space = space; d.done.add(2); }
   return d;
+}
+
+// §4.3 step 4 and the room editor's severities (§4.4): one checkbox per
+// severity, each labelled with where it goes today — "now goes to <room>"
+// unchecked, "moves from <room>" checked — and, for one already routed into
+// `here`, "stops going here" when unchecked. `sevs` is the Set being edited
+// (mutated in place); `routesAfter()` is what a save would write, for the
+// computed route line beneath.
+function severityChoices({ routes, here, sevs, routesAfter, pending, onChange }) {
+  const line = el("p", { class: "small" });
+  const syncLine = () => { const r = computeRouteLine(routesAfter(), pending); line.className = "small " + r.cls; line.textContent = r.text; };
+  const rows = CONNECT_SEVS.map((s) => {
+    const cur = routes[s] && state.identities[routes[s]];
+    const inHere = !!cur && !!here && cur.space === here;
+    const from = cur && !inHere ? roomName(cur.space) : "";
+    const note = el("span", { class: "muted small" });
+    const box = el("input", { type: "checkbox", value: s, checked: sevs.has(s), "data-focus-key": "c-sev-" + s });
+    const sync = () => {
+      note.className = (box.checked ? !!from : inHere) ? "warn small" : "muted small";
+      note.textContent = inHere ? (box.checked ? "" : " — stops going here")
+        : !from ? "" : box.checked ? " — moves from " + from : " — now goes to " + from;
+    };
+    box.addEventListener("change", () => { if (box.checked) sevs.add(s); else sevs.delete(s); sync(); syncLine(); onChange(); });
+    sync();
+    return el("label", { class: "inline" }, box, " ", s === "default" ? "everything else (default)" : s, note);
+  });
+  syncLine();
+  return [el("div", { class: "sevs" }, rows), line];
 }
 
 function connectFlow(query) {
@@ -1086,26 +1121,13 @@ function connectFlow(query) {
     initSevs();
     const a = existing(), here = target();
     const pending = { name: "\u0000new", space: here };
-    const line = el("p", { class: "small" });
-    const syncLine = () => {
+    const routesAfter = () => {
       const routes = Object.assign({}, a ? a.routes : {});
       for (const s of d.sevs) routes[s] = pending.name;
-      const r = computeRouteLine(routes, pending);
-      line.className = "small " + r.cls; line.textContent = r.text;
+      return routes;
     };
-    const rows = CONNECT_SEVS.map((s) => {
-      const cur = a && a.routes[s] && state.identities[a.routes[s]];
-      const from = cur ? roomName(cur.space) : "";
-      const note = el("span", { class: "muted small" });
-      const box = el("input", { type: "checkbox", value: s, checked: d.sevs.has(s), "data-focus-key": "c-sev-" + s });
-      const sync = () => { note.className = box.checked && from ? "warn small" : "muted small"; note.textContent = !from ? "" : box.checked ? " — moves from " + from : " — now goes to " + from; };
-      box.addEventListener("change", () => { if (box.checked) d.sevs.add(s); else d.sevs.delete(s); sync(); syncLine(); touched(); });
-      sync();
-      return el("label", { class: "inline" }, box, " ", s === "default" ? "everything else (default)" : s, note);
-    });
-    syncLine();
     return [el("p", { class: "muted small", text: "Severity picks the sender, and the sender picks the room: a checked severity moves to " + roomName(here) + "." }),
-      el("div", { class: "sevs" }, rows), line, continueBtn(4)];
+      severityChoices({ routes: a ? a.routes : {}, here, sevs: d.sevs, routesAfter, pending, onChange: touched }), continueBtn(4)];
   }
 
   // ---- 5. replies
@@ -1188,10 +1210,8 @@ function connectFlow(query) {
         catch (e) {
           if (e.status !== 428) throw e;
           if (connectDraft !== d) throw e; // the flow was left: no dialog over another page
-          if (e.category === "confirm: stranded alerts") {
-            const ok = await tickConfirm({ title: "Confirm: " + app + "'s dead-man alerts", intro: e.message, reasons: e.reasons,
-              tick: "I understand these alerts will have nowhere to go until an alert or default route is set.", verb: "Connect anyway" });
-            if (!ok) throw new Error("cancelled");
+          if (e.category === STRANDED) {
+            if (!(await strandedConfirm(app, e, "Connect anyway"))) throw new Error("cancelled");
             body.confirm_stranded_alerts = true;
           } else {
             const has = !!(e.reasons && e.reasons.length);
@@ -1280,11 +1300,169 @@ function connectFlow(query) {
   };
   paint();
 }
+// ------------------------------------------------------- room editor ---
+// CG-93 §4.4, C10: one room of one app. One Save per section, each a single
+// existing endpoint call — severities through PUT /api/apps/<id> (putApp, so
+// the inbound and stranded-alerts confirmations apply), each sender through
+// PUT /api/identities/<name>. Replies are app-wide: a line and a link. The
+// unsaved severities are page memory only, kept across a sender save's
+// re-render and dropped when the route leaves #/connection (render()).
+let editorDraft = null; // { hash, sevs }
+const WEBHOOK_SENDER_NOTE = "The display name and avatar recorded here do not change what Chat shows — those are fixed in the webhook's own dialog in Google Chat. Only Replace webhook… changes the sender Chat shows.";
+const CHAT_APP_SENDER_NOTE = "Sent as the Chat Gateway app; its name and icon are set in Google Cloud, not here.";
+
 function connectionEditor(appId, seg) {
+  const a = state.apps[appId];
   const space = "spaces/" + seg;
-  view(el("div", { class: "card" }, el("h2", { text: appId + " in " + roomName(space) }),
-    el("p", { text: "The room editor is not built yet. This room's severities and sender are edited in the app's settings for now." }),
-    el("p", {}, el("button", { type: "button", class: "primary", text: "Open " + appId + "'s settings", on: { click: () => navigate(hrefFor("app", appId)) } }))));
+  const room = roomName(space);
+  const names = a.identities.filter((n) => state.identities[n] && state.identities[n].space === space);
+  if (!names.length) {
+    editorDraft = null;
+    view(el("div", { class: "card" }, el("h2", { text: appId + " does not post into " + room }),
+      el("p", { class: "muted", text: "It holds no sender in this room — it may have been disconnected from another tab." }),
+      el("p", {}, el("a", { href: hrefFor("connections"), text: "Back to Connections" }))));
+    return;
+  }
+  // C8: a hand-edited registry can give the app two senders here. A severity
+  // already routed to one of them keeps it; a newly checked one goes to the
+  // first by name.
+  const sorted = names.slice().sort();
+  const inRoom = new Set(names);
+  const savedHere = CONNECT_SEVS.filter((s) => inRoom.has(a.routes[s]));
+  if (!editorDraft || editorDraft.hash !== shownHash) editorDraft = { hash: shownHash, sevs: new Set(savedHere) };
+  const d = editorDraft;
+  const rerender = () => connectionEditor(appId, seg);
+  const routesAfter = () => {
+    const routes = Object.assign({}, a.routes);
+    for (const s of CONNECT_SEVS) {
+      if (d.sevs.has(s)) { if (!inRoom.has(routes[s])) routes[s] = sorted[0]; }
+      else if (inRoom.has(routes[s])) delete routes[s];
+    }
+    return routes;
+  };
+  // The view's dirty flag is the union of the two sections' unsaved state.
+  const avatarDirty = new Set();
+  const sevsDirty = () => savedHere.length !== d.sevs.size || savedHere.some((s) => !d.sevs.has(s));
+  const syncDirty = () => setDirty(sevsDirty() || avatarDirty.size > 0);
+
+  // ---- severities
+  const sevStatus = el("span", { class: "muted small" });
+  const sevInline = el("div", { class: "callout err", hidden: true });
+  const sevSave = el("button", { type: "button", class: "primary", text: "Save severities" });
+  const sevDiscard = el("button", { type: "button", text: "Discard", on: { click: () => { d.sevs = new Set(savedHere); syncDirty(); rerender(); } } });
+  const syncSevs = () => {
+    const ch = sevsDirty();
+    sevSave.disabled = !ch; sevDiscard.disabled = !ch;
+    sevStatus.textContent = ch ? "Unsaved changes" : "No changes";
+    syncDirty();
+  };
+  sevSave.addEventListener("click", async () => {
+    sevInline.hidden = true; sevSave.disabled = true;
+    try {
+      await putApp(appId, { identities: a.identities.slice(), routes: routesAfter(), allow_inbound: a.allow_inbound,
+        allowed_users: (a.allowed_users || []).slice() });
+      editorDraft = null; setDirty(false);
+      toast("Saved what goes to " + room + " for " + appId + ". Live now.");
+      if (routeFromHash().name === "connection") rerender();
+    } catch (e) {
+      if (!showFormError(e, sevInline)) fail(e);
+      syncSevs();
+      if (sevSave.isConnected && !sevSave.disabled) sevSave.focus(); // it was disabled when the dialog closed
+    }
+  });
+  const sevSection = el("section", { class: "card", "aria-labelledby": "ed-sevs" },
+    el("h3", { id: "ed-sevs", text: "Severities to this room" }),
+    el("p", { class: "muted small", text: "Severity picks the sender, and the sender picks the room: a checked severity moves to " + room + "." }),
+    names.length > 1 ? el("p", { class: "muted small", text: appId + " holds " + names.length + " senders here (" + andList(names) + "); a newly checked severity goes to " + sorted[0] + "." }) : null,
+    a.inbound_locked ? el("p", { class: "muted small", text: "Routes stay editable on an inbound_locked app; its grants do not." }) : null,
+    severityChoices({ routes: a.routes, here: space, sevs: d.sevs, routesAfter, pending: null, onChange: syncSevs }),
+    sevInline,
+    el("div", { class: "savebar" }, sevStatus, sevDiscard, sevSave));
+  syncSevs();
+
+  // ---- sender: one block per identity the app holds here (C8)
+  const senderBlock = (n) => {
+    const i = state.identities[n];
+    if (i.mode === "app") {
+      return el("fieldset", {}, el("legend", { text: n }), el("p", {}, "As Chat Gateway"), el("p", { class: "muted", text: CHAT_APP_SENDER_NOTE }));
+    }
+    const reason = replaceReasonFor(n);
+    const mark = (v) => { if (v) avatarDirty.add(n); else avatarDirty.delete(n); syncDirty(); };
+    return el("fieldset", {}, el("legend", {}, avatarMark(i.avatar, 16), " ", n),
+      el("div", { class: "callout", text: WEBHOOK_SENDER_NOTE }),
+      i.env_resolved ? null : el("p", { class: "error", text: "Webhook URL not set" }),
+      identityNameRow(n, rerender),
+      identityAvatarCard(n, rerender, mark),
+      reason ? [el("p", {}, el("button", { type: "button", text: "Replace webhook…", disabled: true })), el("div", { class: "callout", text: reason })]
+        : el("p", {}, el("a", { href: hrefFor("replace", n), text: "Replace webhook…" })));
+  };
+  const senderSection = el("section", { class: "card", "aria-labelledby": "ed-sender" },
+    el("h3", { id: "ed-sender", text: "Sender" }), names.map(senderBlock));
+
+  // ---- replies (app-wide) and disconnect
+  const repliesSection = el("section", { class: "card", "aria-labelledby": "ed-replies" },
+    el("h3", { id: "ed-replies", text: "Replies" }), repliesLine(appId, a),
+    el("p", {}, "Replies are set for the whole app, not per room: ", el("a", { href: hrefFor("app", appId), text: "change them in " + appId + "'s settings" }), "."));
+  const disconnectSection = el("section", { class: "card", "aria-labelledby": "ed-disconnect" },
+    el("h3", { id: "ed-disconnect", text: "Disconnect" }),
+    el("p", { class: "muted small", text: "Stops " + appId + " posting into " + room + ": removes its sender" + (names.length > 1 ? "s" : "") + " here from its grants and the routes to " + (names.length > 1 ? "them" : "it") + "." }),
+    el("p", {}, el("button", { type: "button", class: "danger", text: "Disconnect…", disabled: !!a.inbound_locked,
+      on: { click: () => disconnectDialog(appId, space) } })),
+    a.inbound_locked ? el("div", { class: "callout", text: FILE_EDIT }) : null);
+
+  view(el("h2", { text: appId + " in " + room }),
+    el("p", { class: "muted small" }, el("span", { title: space, text: space }), " · ", el("a", { href: hrefFor("app", appId), text: "All of " + appId + "'s settings" })),
+    sevSection, senderSection, repliesSection, disconnectSection);
+}
+
+// CG-93 §4.4, C6, C9: one POST /admin/api/disconnect after a typed confirm
+// (the app id) whose intro names what loses its route. The stranded-alerts
+// warning is computed here from state, and the server still enforces it: a
+// 428 opens the tick dialog and the same body goes again with both flags.
+async function disconnectDialog(appId, space) {
+  const a = state.apps[appId];
+  if (!a) return;
+  if (a.inbound_locked) { toast(FILE_EDIT, true); return; }
+  const room = roomName(space);
+  const names = a.identities.filter((n) => state.identities[n] && state.identities[n].space === space);
+  const after = Object.assign({}, a.routes);
+  for (const s of Object.keys(after)) if (names.includes(after[s])) delete after[s];
+  const dropped = ROW_ORDER.filter((s) => a.routes[s] && names.includes(a.routes[s]));
+  const unrouted = SEVERITIES.filter((s) => !after[s] && !after.default);
+  const checks = a.heartbeat_checks || 0;
+  const stranded = checks > 0 && !!(a.routes.alert || a.routes.default) && !(after.alert || after.default);
+  const unheld = names.filter((n) => holders(n).every((h) => h === appId));
+  const intro = "Removes " + andList(names) + " from " + appId + "'s grants"
+    + (dropped.length ? " and its routes for " + andList(dropped.map(sevWords)) : "") + ". "
+    + (unrouted.length ? andList(unrouted) + (unrouted.length === 1 ? " is" : " are") + " left without a route: /v1/notify returns 503 for "
+      + (unrouted.length === 1 ? "it." : "them.") : "No severity is left without a route.");
+  const reasons = [];
+  if (stranded) reasons.push(appId + " has " + checks + " dead-man checks; their alerts would have nowhere to go and /healthz would report alerts_undeliverable.");
+  if (names.some((n) => state.identities[n].mode === "app")) reasons.push("The Chat Gateway app stays in the room; remove it in Google Chat if nothing else posts there.");
+  // Offered only when no other app holds a sender being dropped; default checked.
+  const box = unheld.length ? el("input", { type: "checkbox", checked: true }) : null;
+  // A URL set in the process environment cannot be removed from here: the
+  // server keeps that identity (un-granted) and says so; the label says it first.
+  const inProcess = unheld.filter((n) => state.identities[n].mode === "webhook" && state.identities[n].secret_source === "process");
+  const webhookSecret = unheld.some((n) => state.identities[n].mode === "webhook" && !inProcess.includes(n));
+  const extra = box ? el("label", {}, box, " Also delete " + andList(unheld) + (webhookSecret ? " and the managed webhook secret" + (unheld.length === 1 ? "" : "s") : "")
+    + " — no other app holds " + (unheld.length === 1 ? "it" : "them") + "."
+    + (inProcess.length ? " " + andList(inProcess) + " will be kept: " + (inProcess.length === 1 ? "its" : "their") + " webhook URL is set in the gateway's process environment." : "")) : null;
+  const typed = await typedConfirm({ title: "Disconnect " + appId + " from " + room + "?", intro, reasons, extra,
+    expected: appId, verb: "Disconnect", tone: "danger" });
+  if (typed === null) return;
+  const del = !!box && box.checked;
+  let r;
+  try {
+    r = await withStrandedConfirm(appId, (ack) => write("POST", "/admin/api/disconnect",
+      { app_id: appId, space, delete_unheld_identities: del, confirm_app_id: typed, confirm_stranded_alerts: ack }), "Disconnect anyway");
+  } catch (e) { fail(e); return; }
+  const parts = ["Disconnected " + appId + " from " + room + ".", "Removed: " + r.removed.join(", ") + "."];
+  if (r.deleted.length) parts.push("Deleted: " + r.deleted.join(", ") + ".");
+  if (r.kept.length) parts.push("Kept: " + r.kept.join(", ") + " — its webhook URL is set in the gateway's process environment — remove it there.");
+  editorDraft = null; setDirty(false);
+  navigate(hrefFor("connections"));
+  notify(parts.join(" "), { sticky: r.kept.length > 0 });
 }
 
 // ------------------------------------------------------------ app form ---
@@ -1477,10 +1655,11 @@ function readAppFields(form, a) {
 }
 
 // A 428 from the server means "this widens inbound": show rule #6 and ask for the typed id.
+// A stranded-alerts 428 is not that question: it passes through to withStrandedConfirm.
 async function withInboundConfirm(appId, send) {
   try { return await send(""); }
   catch (e) {
-    if (e.status !== 428) throw e;
+    if (e.status !== 428 || e.category === STRANDED) throw e;
     // The server's 428 detail already quotes rule #6; add it only if it does not.
     const has = !!(e.reasons && e.reasons.length); // bullets cover the detail; do not print both
     const typed = await typedConfirm({ title: "Confirm: widen inbound for " + appId,
@@ -1489,6 +1668,32 @@ async function withInboundConfirm(appId, send) {
     if (typed === null) throw new Error("cancelled");
     return await send(typed);
   }
+}
+
+// CG-93 C9: the ONE dialog for a 428 `confirm: stranded alerts`, from any save
+// (connect, the app inspector, the room editor, disconnect). A warning, not a
+// refusal: a tick, with the server's own words and reasons.
+function strandedConfirm(appId, e, verb) {
+  return tickConfirm({ title: "Confirm: " + appId + "'s dead-man alerts", intro: e.message, reasons: e.reasons,
+    tick: "I understand these alerts will have nowhere to go until an alert or default route is set.", verb });
+}
+// Runs `send(false)`; a stranded-alerts 428 asks once and sends again with the
+// acknowledgement. Anything else passes through, so this nests inside
+// withInboundConfirm: the server judges inbound first, so a widening resubmit
+// can still meet this question, and answers it here.
+async function withStrandedConfirm(appId, send, verb) {
+  try { return await send(false); }
+  catch (e) {
+    if (e.status !== 428 || e.category !== STRANDED) throw e;
+    if (!(await strandedConfirm(appId, e, verb || "Save anyway"))) throw new Error("cancelled");
+    return await send(true);
+  }
+}
+// The one PUT /admin/api/apps/<id>: the app inspector's Save and the room
+// editor's severities Save both come through here, so both confirmations apply.
+function putApp(appId, body) {
+  return withInboundConfirm(appId, (c) => withStrandedConfirm(appId, (ack) =>
+    write("PUT", "/admin/api/apps/" + encodeURIComponent(appId), Object.assign({}, body, { confirm_app_id: c, confirm_stranded_alerts: ack }))));
 }
 
 // ------------------------------------------------------------- dialog ---
@@ -1508,8 +1713,9 @@ function dialogClosed(dlg, trigger) {
 
 // Typed confirmation: the verb button stays disabled until the text equals
 // `expected`, so a mismatch cannot be submitted. Resolves the typed text, or
-// null on Cancel/Escape.
-async function typedConfirm({ title, intro, reasons, note, expected, verb, tone }) {
+// null on Cancel/Escape. `extra`: controls the caller reads after it resolves
+// (the disconnect dialog's "also delete" checkbox), shown above the typed field.
+async function typedConfirm({ title, intro, reasons, note, extra, expected, verb, tone }) {
   const dlg = $("confirm");
   if (dlg.open) await closeOpen(dlg);
   const trigger = document.activeElement;
@@ -1528,6 +1734,7 @@ async function typedConfirm({ title, intro, reasons, note, expected, verb, tone 
     intro ? el("p", { text: intro }) : null,
     reasons && reasons.length ? el("ul", {}, reasons.map((r) => el("li", { text: r }))) : null,
     note ? el("p", { class: "muted", text: note }) : null,
+    extra || null,
     el("label", {}, "Type ", el("strong", { text: expected }), " to confirm", input),
     el("p", {}, verbBtn, " ", cancelBtn)]));
   const closed = dialogClosed(dlg, trigger);
@@ -1703,7 +1910,7 @@ function appInspector(appId, query) {
     ev.preventDefault();
     inline.hidden = true;
     try {
-      await withInboundConfirm(appId, (c) => write("PUT", "/admin/api/apps/" + encodeURIComponent(appId), Object.assign(readAppFields(form, a), { confirm_app_id: c })));
+      await putApp(appId, readAppFields(form, a));
       toast("Saved " + appId + ". Live now.");
       clean(); // re-render from the refreshed state; the bar reads "No changes"
     } catch (e) {
@@ -1969,29 +2176,27 @@ function recordedAvatar(v) {
   if (!v) return "Recorded: none recorded";
   return (state.avatars || []).includes(v) ? "Recorded: bundled icon “" + v + "”" : "Recorded: custom URL — " + v;
 }
-function identityInspector(name) {
+// Why Replace webhook… is unavailable for an identity, or "" when it is not.
+// Shared by the identity inspector and the room editor (§4.4).
+function replaceReasonFor(name) {
   const i = state.identities[name];
-  const hs = holders(name);
-  const room = (state.rooms || {})[i.space || ""];
-  const roomLocker = room && room.locked_by;
   const heldLocked = lockedHolders().get(name);
-  const url = "/admin/api/identities/" + encodeURIComponent(name);
-  const replaceReason = i.mode !== "webhook" ? "Chat-app identity — there is no webhook to replace."
+  return i.mode !== "webhook" ? "Chat-app identity — there is no webhook to replace."
     : heldLocked ? "Held by " + heldLocked + ", which is inbound_locked — replacing its webhook is a registry file edit, not a console action."
       : i.secret_source === "process" ? "The webhook URL is set in the gateway's process environment — change it there." : "";
-  const deleteReason = hs.length ? "Remove it from " + hs.length + (hs.length === 1 ? " app" : " apps") + " first. Use Remove grant… beside each holder above." : "";
-
-  // Header and display name (inline rename).
-  const status = i.mode !== "webhook" ? el("p", {}, el("span", { class: "dot" }), "Chat-app identity — sends through the service account; no webhook to replace here.")
-    : i.env_resolved ? el("p", { class: "ok" }, el("span", { class: "dot ok" }), "Webhook ready · from " + keySourceWords(i.secret_source))
-      : el("p", { class: "error" }, el("span", { class: "dot err" }), "Webhook URL not set — " + i.webhook_url_env + " is unset; sends as this identity fail at dispatch");
+}
+// CG-92 inline rename: one PUT /admin/api/identities/<name>, then `onSaved`
+// re-renders whichever view holds it (the identity inspector, the room editor).
+function identityNameRow(name, onSaved) {
+  const i = state.identities[name];
+  const url = "/admin/api/identities/" + encodeURIComponent(name);
   const nameRow = el("p", {});
   const showName = () => nameRow.replaceChildren(...toNodes(["Display name: ", el("strong", { text: i.display }), " ",
-    el("button", { type: "button", text: "Rename…", on: { click: editName } })]));
+    el("button", { type: "button", text: "Rename…", "aria-label": "Rename " + name, on: { click: editName } })]));
   const editName = () => {
     const input = el("input", { value: i.display, "aria-label": "Display name", autocomplete: "off" });
     const save = async () => {
-      try { await write("PUT", url, { display: input.value.trim() }); toast("Saved display name for " + name + "."); identityInspector(name); }
+      try { await write("PUT", url, { display: input.value.trim() }); toast("Saved display name for " + name + "."); onSaved(); }
       catch (e) { fail(e); }
     };
     input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); save(); } });
@@ -2000,22 +2205,27 @@ function identityInspector(name) {
     input.focus();
   };
   showName();
-
-  // Avatar card: recorded value, or the picker with Save avatar / Cancel.
+  return nameRow;
+}
+// CG-92 avatar card: the recorded value, or the picker with Save avatar /
+// Cancel — its own PUT. `markDirty(bool)` reports an unsaved pick to the view.
+function identityAvatarCard(name, onSaved, markDirty) {
+  const i = state.identities[name];
+  const url = "/admin/api/identities/" + encodeURIComponent(name);
   const avatarCard = el("div", { class: "card" });
   const showAvatar = () => {
-    setDirty(false);
+    markDirty(false);
     avatarCard.replaceChildren(...toNodes([el("h3", { text: "Avatar" }),
       el("p", {}, avatarMark(i.avatar, 20), " ", recordedAvatar(i.avatar)),
-      el("p", {}, el("button", { type: "button", text: "Change avatar…", on: { click: pickAvatar } })),
+      el("p", {}, el("button", { type: "button", text: "Change avatar…", "aria-label": "Change avatar of " + name, on: { click: pickAvatar } })),
       el("p", { class: "muted small", text: "The icon Chat shows is set in the webhook's dialog in Google Chat; the gateway cannot set it. What is recorded here is which icon you chose, so the board can show it and you can paste its URL again when the webhook is recreated." })]));
   };
   const pickAvatar = () => {
     let pending = i.avatar || "";
-    const picker = avatarPicker({ value: pending, onChange: (v) => { pending = v; setDirty(pending !== (i.avatar || "")); } });
+    const picker = avatarPicker({ value: pending, onChange: (v) => { pending = v; markDirty(pending !== (i.avatar || "")); } });
     const save = async () => {
       if (!picker.isValid()) { toast("The custom avatar must be an https address (or clear it).", true); return; }
-      try { await write("PUT", url, { avatar: pending }); setDirty(false); toast("Saved avatar for " + name + "."); identityInspector(name); }
+      try { await write("PUT", url, { avatar: pending }); markDirty(false); toast("Saved avatar for " + name + "."); onSaved(); }
       catch (e) { fail(e); }
     };
     avatarCard.replaceChildren(...toNodes([el("h3", { text: "Avatar" }), picker,
@@ -2024,6 +2234,24 @@ function identityInspector(name) {
         el("button", { type: "button", text: "Cancel", on: { click: showAvatar } }))]));
   };
   showAvatar();
+  return avatarCard;
+}
+
+function identityInspector(name) {
+  const i = state.identities[name];
+  const hs = holders(name);
+  const room = (state.rooms || {})[i.space || ""];
+  const roomLocker = room && room.locked_by;
+  const replaceReason = replaceReasonFor(name);
+  const deleteReason = hs.length ? "Remove it from " + hs.length + (hs.length === 1 ? " app" : " apps") + " first. Use Remove grant… beside each holder above." : "";
+
+  // Header and display name (inline rename).
+  const status = i.mode !== "webhook" ? el("p", {}, el("span", { class: "dot" }), "Chat-app identity — sends through the service account; no webhook to replace here.")
+    : i.env_resolved ? el("p", { class: "ok" }, el("span", { class: "dot ok" }), "Webhook ready · from " + keySourceWords(i.secret_source))
+      : el("p", { class: "error" }, el("span", { class: "dot err" }), "Webhook URL not set — " + i.webhook_url_env + " is unset; sends as this identity fail at dispatch");
+  const nameRow = identityNameRow(name, () => identityInspector(name));
+  // Avatar card: recorded value, or the picker with Save avatar / Cancel.
+  const avatarCard = identityAvatarCard(name, () => identityInspector(name), setDirty);
 
   // Held by.
   const heldBy = el("div", { class: "card" }, el("h3", { text: "Held by" }),
@@ -2271,6 +2499,7 @@ function render() {
   lastRenderedHash = shownHash;
   if (name !== "new-app" && name !== "new-identity") draft = null;
   if (name !== "connect") { connectDraft = null; connectRepaint = null; }
+  if (name !== "connection") editorDraft = null;
   setCrumbs();
   switch (name) {
     case "connections":
@@ -2287,7 +2516,11 @@ function render() {
       break;
     case "connection": {
       const a = (Object.hasOwn(state.apps, params.app) && state.apps[params.app]) || notFound("app", params.app);
-      if (a) { setNav(null); setCrumbs({ text: "Connections", href: hrefFor("connections") }, { text: params.app + " · room " + params.space }); connectionEditor(params.app, params.space); }
+      if (a) {
+        setNav(null); setCrumbs({ text: "Connections", href: hrefFor("connections") }, { text: params.app + " · room " + params.space });
+        connectionEditor(params.app, params.space);
+        if (entering && !rooms) loadRooms(false); // room names on a deep link; repaints when it lands
+      }
       break;
     }
     case "app": {
@@ -2335,7 +2568,8 @@ window.addEventListener("hashchange", () => {
 });
 
 // --------------------------------------------------------------- notices ---
-// Successes are role="status" and dismiss themselves after 6 s; refusals are
+// Successes are role="status" and dismiss themselves after 6 s (unless
+// `sticky`: a success that leaves the operator a to-do); refusals are
 // role="alert" and stay until dismissed. Refusals also render at the control.
 function notify(msg, opts) {
   const kind = opts && opts.kind === "alert" ? "alert" : "status";
@@ -2343,7 +2577,7 @@ function notify(msg, opts) {
   const n = el("div", { class: "notice " + kind, role: kind }, el("p", { text: msg }), dismiss);
   dismiss.addEventListener("click", () => n.remove());
   $("notices").append(...toNodes([n]));
-  if (kind === "status") setTimeout(() => n.remove(), 6000);
+  if (kind === "status" && !(opts && opts.sticky)) setTimeout(() => n.remove(), 6000); // sticky: a to-do, dismissed by hand
   return n;
 }
 
