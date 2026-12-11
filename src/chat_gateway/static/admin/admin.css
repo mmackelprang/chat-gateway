@@ -160,6 +160,32 @@ details.rowmenu > div { position:absolute; right:0; z-index:5; background:var(--
 .ready-section h3 { font-size:.95rem; margin:0 0 .25rem; }
 ul.ready { list-style:none; padding:0; margin:.25rem 0; }
 ul.ready li { display:flex; align-items:center; gap:.75rem; padding:.25rem 0; border-bottom:1px dashed var(--line); }
+/* CG-93 connect flow: numbered steps, actor badges, manual-step callouts */
+.step { border:1px solid var(--line); border-radius:8px; background:var(--card); margin:.6rem 0; padding:.5rem 1rem; }
+.step.open { padding:.75rem 1rem 1rem; }
+.step-head { margin:0 0 .5rem; font-size:1rem; display:flex; flex-wrap:wrap; align-items:center; gap:.35rem; }
+.step-head:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.step-line { margin:0; display:flex; flex-wrap:wrap; align-items:baseline; gap:.25rem .5rem; }
+.step-num { font-weight:600; }
+.step-line button.change { margin-left:auto; padding:.1rem .6rem; font-size:.9em; }
+.actor { display:inline-block; padding:0 .45rem; border-radius:999px; border:1px solid var(--line); font-size:.78em; font-weight:500; line-height:1.6; white-space:nowrap; }
+.actor-console { color:var(--muted); }
+.actor-chat { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+.actor-app { border-color:var(--warn); color:var(--warn); }
+.manual-step { border-left:4px solid var(--accent); background:var(--accent-soft); border-radius:0 6px 6px 0; padding:.5rem .75rem; margin:.5rem 0; }
+.manual-head { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; margin:0 0 .35rem; }
+.manual-status { font-size:.85em; font-weight:600; color:var(--warn); }
+.manual-status.ok { color:var(--ok); }
+svg.person { width:16px; height:16px; fill:var(--accent); flex:none; }
+.console-part { margin:.75rem 0 0; }
+.indent { margin-left:1.6rem; }
+label.inline { display:inline-flex; align-items:center; gap:.3rem; margin:.35rem 1rem .35rem 0; }
+.choices { display:grid; grid-template-columns:repeat(auto-fit, minmax(16rem, 1fr)); gap:.75rem; }
+button.choice { display:flex; flex-direction:column; align-items:flex-start; gap:.3rem; text-align:left; padding:.75rem 1rem; }
+button.choice[aria-pressed="true"] { border-color:var(--accent); background:var(--accent-soft); }
+ul.pick-rooms { list-style:none; padding:0; margin:.25rem 0; }
+ul.pick-rooms li { padding:.2rem 0; border-bottom:1px dashed var(--line); }
+.sevs { display:flex; flex-direction:column; }
 /* phone: matrix collapses to app cards */
 .cards { display:none; }
 @media (max-width: 720px) {

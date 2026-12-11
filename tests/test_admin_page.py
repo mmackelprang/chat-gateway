@@ -633,3 +633,72 @@ def test_successful_verify_rereads_discovery():
     fn = _fn(_js(), "async function verifyRow(")
     ok = fn.index('"/admin/api/verify"')
     assert "loadRooms(false)" in fn[ok:fn.index("catch (e)")]
+
+
+# --- CG-93 Task 7: the guided Connect a room flow ------------------------------
+
+def test_actor_badges_use_the_three_labels():
+    js = _js()
+    fn = _fn(js, "function actorBadge(")
+    assert '"actor actor-" + kind' in fn
+    assert 'const ACTORS = { console: "Console", chat: "You · in Google Chat", app: "You · in your app" };' in js
+    assert "Waiting for you" in js
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    for cls in (".actor-console", ".actor-chat", ".actor-app"):
+        assert cls in css, cls
+    m = re.search(r"\.manual-step\s*\{([^}]*)\}", css)
+    assert m and "border-left" in m.group(1) and "var(--accent)" in m.group(1)
+
+
+def test_connect_flow_posts_once_to_connect():
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert fn.count('"/admin/api/connect"') == 1 and js.count('"/admin/api/connect"') == 1
+    # a room joined seconds ago is not refused from the server's 60 s cache
+    assert "loadRooms(true)" in fn
+    assert fn.index("loadRooms(true)") < fn.index('"/admin/api/connect"')
+    # a widening 428 is the typed confirm; both confirmations ride the resubmit
+    assert "typedConfirm(" in fn and "confirm_app_id" in fn and "confirm_stranded_alerts" in fn
+    # refusals land at their step, through explain() / the stale panel
+    step = _fn(js, "function connectStepFor(")
+    for cat in ("refused: already connected", "refused: not in room", "refused: discovery failed",
+                "refused: no chat app", "refused: bad space", "refused: already exists"):
+        assert f'"{cat}"' in step, cat
+    assert "showFormError(" in fn  # the stale panel, or explain()'s words
+    for cat in ("refused: already connected", "refused: already exists"):
+        assert f'case "{cat}"' in _fn(js, "function explain("), cat
+    # the home screen's Test logic is shared, not copied
+    assert "testControls(" in fn and "testControls(" in _fn(js, "function senderLine(")
+
+
+def test_key_step_precedes_test_for_new_apps():
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert "r.key ? [keyStep, testStep] : [testStep, keyStep]" in fn
+    assert "This is the only time it is shown." in fn
+    assert "already has a key; nothing to do in the app" in fn
+    # the reveal panel's pieces are reused, not forked
+    assert "reveal(r, true)" in fn
+    assert js.count('"MCP client config"') == 1
+
+
+def test_webhook_url_field_is_cleared_after_save():
+    """Hard rule #2: the URL is read once, at submit, never kept in page state,
+    and the field is emptied as soon as the request returns, success or not."""
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert 'type: "password"' in fn[fn.index("const urlInput"):][:300]
+    assert 'autocomplete: "off"' in fn[fn.index("const urlInput"):][:300]
+    assert fn.count("urlInput.value") <= 4
+    assert "webhook_url: urlInput.value" in fn
+    assert re.search(r"finally\s*\{\s*urlInput\.value = \"\";", fn)
+    assert "d.webhook_url" not in js and "webhookUrl" not in js
+
+
+def test_stranded_alerts_needs_a_tick():
+    js = _js()
+    tick = _fn(js, "async function tickConfirm(")
+    assert 'type: "checkbox"' in tick and "verbBtn.disabled = !box.checked" in tick
+    fn = _fn(js, "function connectFlow(")
+    assert '"confirm: stranded alerts"' in fn and "tickConfirm(" in fn
+    assert "confirm_stranded_alerts = true" in fn
