@@ -702,3 +702,33 @@ def test_stranded_alerts_needs_a_tick():
     fn = _fn(js, "function connectFlow(")
     assert '"confirm: stranded alerts"' in fn and "tickConfirm(" in fn
     assert "confirm_stranded_alerts = true" in fn
+
+
+def test_changing_the_app_resets_steps_4_and_5():
+    """Review fix 1: step 4's defaults belong to the chosen app (new vs
+    existing, and which one). A different app recomputes them and walks
+    steps 4 and 5 again instead of submitting the previous app's set."""
+    fn = _fn(_js(), "function connectFlow(")
+    chosen = fn[fn.index("function appChosen("):]
+    chosen = chosen[:chosen.index("\n  }\n")]
+    assert "d.chosenFor === appKey()" in chosen
+    assert "d.sevsFor = null" in chosen and "d.repliesFor = null" in chosen
+    assert "d.done.delete(4)" in chosen and "d.done.delete(5)" in chosen
+    assert "if (n === 1) appChosen();" in fn
+    assert 'const appKey = () => d.appMode + ":" + appId();' in fn
+    assert "if (d.sevsFor === appKey()) return;" in fn and "if (d.repliesFor === appKey()) return;" in fn
+
+
+def test_a_submit_that_returns_after_leaving_never_paints_or_drops_a_key():
+    """Review fix 2: Discard during the POST nulls connectDraft; the orphaned
+    submit must not paint the flow over the new page, and a minted key goes
+    to the key panel rather than being lost."""
+    fn = _fn(_js(), "function connectFlow(")
+    sub = fn[fn.index("async function submit("):]
+    post = sub.index('"/admin/api/connect"')
+    guard = sub.index("if (connectDraft !== d) {\n", post)
+    assert "if (r && r.key) showKey(r);" in sub[guard:guard + 300]
+    assert guard < sub.index("d.result = r;")
+    # no confirm dialog over another page, and nothing sent after leaving mid-check
+    assert "if (connectDraft !== d) throw e;" in sub
+    assert sub.index("if (connectDraft !== d) return;") < post

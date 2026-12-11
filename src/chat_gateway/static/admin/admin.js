@@ -836,12 +836,12 @@ function connectStepFor(e) {
 function newConnectDraft(hash, query) {
   const d = { hash, step: 0, done: new Set(), appMode: "existing", app: "", newId: "", sender: "", space: "", hookSpace: "",
     urlCleared: false, display: "", avatar: "", sevs: null, sevsFor: null, replies: null, repliesFor: null,
-    error: null, busy: false, result: null, keyStored: false, arrived: null, preNote: "" };
+    error: null, busy: false, result: null, keyStored: false, arrived: null, preNote: "", chosenFor: null };
   const app = query.get("app"), space = query.get("space");
   if (app) {
     if (!Object.hasOwn(state.apps, app)) d.preNote = "No app " + app + " is registered — choose one below.";
     else if (state.apps[app].inbound_locked) d.preNote = "Grants on " + app + " are a registry file edit, not a console action.";
-    else { d.app = app; d.done.add(1); }
+    else { d.app = app; d.done.add(1); d.chosenFor = "existing:" + app; }
   }
   if (space && SPACE_ID.test(space) && !verifyUnavailable()) { d.sender = "app"; d.space = space; d.done.add(2); }
   return d;
@@ -859,25 +859,26 @@ function connectFlow(query) {
   urlInput.addEventListener("input", () => { d.hookSpace = webhookSpace(urlInput.value); d.urlCleared = false; touched(); if (roomLineSync) roomLineSync(); });
 
   const appId = () => (d.appMode === "new" ? d.newId : d.app);
+  const appKey = () => d.appMode + ":" + appId(); // the step-4/5 defaults belong to this choice
   const existing = () => (d.appMode === "existing" && d.app && Object.hasOwn(state.apps, d.app) ? state.apps[d.app] : null);
   const target = () => (d.sender === "app" ? d.space : d.hookSpace);
   const isDone = (n) => d.done.has(n) && !(n === 3 && d.sender === "webhook" && d.urlCleared);
   const firstOpen = () => { for (let n = 1; n <= 5; n++) if (!isDone(n)) return n; return 6; };
   const touched = () => { if (!d.result) setDirty(true, DISCARD_CONNECT); };
   const heldIn = (space) => { const a = existing(); return !!a && a.identities.some((n) => state.identities[n] && state.identities[n].space === space); };
-  const repliesOn = () => (d.replies && d.repliesFor === appId() ? d.replies.allow : !!(existing() && existing().allow_inbound));
+  const repliesOn = () => (d.replies && d.repliesFor === appKey() ? d.replies.allow : !!(existing() && existing().allow_inbound));
   if (!d.result && !d.busy) d.step = d.step ? Math.min(d.step, firstOpen()) : firstOpen();
 
   function initSevs() {
-    if (d.sevsFor === appId()) return;
+    if (d.sevsFor === appKey()) return;
     const a = existing();
-    d.sevsFor = appId();
+    d.sevsFor = appKey();
     d.sevs = new Set(a && Object.keys(a.routes).length ? [] : CONNECT_SEVS); // all four only for an app with no routes
   }
   function initReplies() {
-    if (d.repliesFor === appId()) return;
+    if (d.repliesFor === appKey()) return;
     const a = existing();
-    d.repliesFor = appId();
+    d.repliesFor = appKey();
     d.replies = { allow: !!(a && a.allow_inbound), users: a ? (a.allowed_users || []).join("\n") : "",
       callback: "", callbackRemove: false, unreachable: "", unreachableRemove: false };
   }
@@ -889,7 +890,7 @@ function connectFlow(query) {
     return repliesOn() && (!a || !a.allow_inbound || !spacesOf(a.identities).has(target()));
   }
   function replyBody() {
-    const a = existing(), rp = d.replies && d.repliesFor === appId() ? d.replies : null;
+    const a = existing(), rp = d.replies && d.repliesFor === appKey() ? d.replies : null;
     if (!rp) return a ? {} : { allow_inbound: false }; // hard rule #7: a new app writes it explicitly
     const out = { allow_inbound: rp.allow };
     if (rp.allow) {
@@ -906,12 +907,22 @@ function connectFlow(query) {
   function head(n, kinds) {
     return el("h3", { class: "step-head", id: "step-" + n, tabindex: "-1" }, el("span", { text: n + " · " + CONNECT_TITLES[n] }), " ", kinds.map(actorBadge));
   }
+  // A different app (id, or new vs existing) brings its own step-4 defaults
+  // and reply settings: recompute them and walk steps 4 and 5 again, so a
+  // severity never moves on another app's defaults without its "moves from".
+  function appChosen() {
+    if (d.chosenFor === appKey()) return;
+    d.chosenFor = appKey();
+    d.sevs = null; d.sevsFor = null; d.replies = null; d.repliesFor = null;
+    d.done.delete(4); d.done.delete(5);
+  }
   function continueBtn(n, check) {
     const err = el("p", { class: "error small", role: "alert" });
     const btn = el("button", { type: "button", class: "primary", text: "Continue", on: { click: () => {
       const msg = check ? check() : "";
       err.textContent = msg;
       if (msg) return;
+      if (n === 1) appChosen();
       d.done.add(n); d.error = null; touched();
       d.step = firstOpen();
       paint(d.step);
@@ -1169,12 +1180,14 @@ function connectFlow(query) {
     try {
       // A room joined seconds ago is not refused from the server's 60 s cache.
       if (d.sender === "app") await loadRooms(true);
+      if (connectDraft !== d) return; // left during the room check: nothing was sent
       const body = Object.assign({ app_id: app, new_app: d.appMode === "new", sender: d.sender, severities: sevsChosen() }, replyBody(),
         d.sender === "app" ? { space: d.space } : { webhook_url: urlInput.value, display: d.display.trim(), avatar: d.avatar });
       for (;;) {
         try { r = await write("POST", "/admin/api/connect", body); break; }
         catch (e) {
           if (e.status !== 428) throw e;
+          if (connectDraft !== d) throw e; // the flow was left: no dialog over another page
           if (e.category === "confirm: stranded alerts") {
             const ok = await tickConfirm({ title: "Confirm: " + app + "'s dead-man alerts", intro: e.message, reasons: e.reasons,
               tick: "I understand these alerts will have nowhere to go until an alert or default route is set.", verb: "Connect anyway" });
@@ -1191,12 +1204,21 @@ function connectFlow(query) {
       }
     } catch (e) {
       if (e.status === 401) { fail(e); return; }
+      if (connectDraft !== d) { if (e.message !== "cancelled") toast("Connect a room was not saved: " + explain(e), true); return; }
       if (e.message === "cancelled") toast("Cancelled — nothing was saved.");
       else { d.error = { step: connectStepFor(e), e, app, space }; d.step = d.error.step; }
     } finally {
       urlInput.value = "";
       if (d.sender === "webhook") d.urlCleared = true;
       d.busy = false;
+    }
+    // The operator left while the POST was in flight (Discard): never paint
+    // this flow over the page they went to, and never drop a minted key — it
+    // goes to the one key panel, which no discard guard can skip.
+    if (connectDraft !== d) {
+      if (r && r.key) showKey(r);
+      else if (r) notify("Connected " + r.app_id + " to " + roomName(r.space) + ". Live now.");
+      return;
     }
     if (r) {
       d.result = r;
