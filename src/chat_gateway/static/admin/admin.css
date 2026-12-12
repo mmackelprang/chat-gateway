@@ -134,9 +134,65 @@ table.plain { font-size:.9em; }
 /* sticky save bar */
 .savebar { position:sticky; bottom:0; background:var(--panel); border-top:1px solid var(--line); padding:.6rem 0; display:flex; gap:.75rem; align-items:center; justify-content:flex-end; margin-top:1rem; }
 .savebar .muted { margin-right:auto; }
+/* CG-93 connections home: one card per app, a grid of sender lines (room · severities · sender · actions) */
+.conn-head { display:flex; align-items:center; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
+.conn-head h2 { margin:0; }
+.advanced-tools { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin:0 0 .75rem; }
+.advanced-tools .muted { margin-right:auto; }
+.conncard { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.75rem 1rem; margin:1rem 0; }
+.conncard-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:.25rem .75rem; }
+.conncard-head h3 { margin:0; font-size:1rem; }
+.conncard-head .status-strip { margin:0; }
+.conncard-head > button { margin-left:auto; }
+.connrows { display:grid; grid-template-columns:minmax(9rem,1.1fr) minmax(7rem,.9fr) minmax(9rem,1.2fr) auto; gap:.35rem .75rem; align-items:center; margin:.6rem 0 .25rem; }
+.c-room .muted { display:block; }
+.c-actions { display:flex; gap:.4rem; align-items:center; justify-content:flex-end; flex-wrap:wrap; }
+.c-state, .c-result { grid-column:1 / -1; margin:0 0 .25rem; font-size:.9em; }
+/* never display:none: the role=status line must already be in the accessibility tree when its text arrives */
+.c-result:empty { margin:0; min-height:0; }
+.replies { margin:.4rem 0 0; }
+details.rowmenu { position:relative; }
+details.rowmenu summary { list-style:none; cursor:pointer; padding:.4rem .6rem; border:1px solid var(--line); border-radius:6px; background:var(--card); }
+details.rowmenu summary::-webkit-details-marker { display:none; }
+details.rowmenu summary:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+details.rowmenu > div { position:absolute; right:0; z-index:5; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:.4rem .6rem; white-space:nowrap; display:flex; flex-direction:column; align-items:flex-start; gap:.4rem; }
+.ready-section { margin:1.25rem 0; }
+.ready-section h3 { font-size:.95rem; margin:0 0 .25rem; }
+ul.ready { list-style:none; padding:0; margin:.25rem 0; }
+ul.ready li { display:flex; align-items:center; gap:.75rem; padding:.25rem 0; border-bottom:1px dashed var(--line); }
+/* CG-93 connect flow: numbered steps, actor badges, manual-step callouts */
+.step { border:1px solid var(--line); border-radius:8px; background:var(--card); margin:.6rem 0; padding:.5rem 1rem; }
+.step.open { padding:.75rem 1rem 1rem; }
+.step-head { margin:0 0 .5rem; font-size:1rem; display:flex; flex-wrap:wrap; align-items:center; gap:.35rem; }
+.step-head:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.step-line { margin:0; display:flex; flex-wrap:wrap; align-items:baseline; gap:.25rem .5rem; }
+.step-num { font-weight:600; }
+.step-line button.change { margin-left:auto; padding:.1rem .6rem; font-size:.9em; }
+.actor { display:inline-block; padding:0 .45rem; border-radius:999px; border:1px solid var(--line); font-size:.78em; font-weight:500; line-height:1.6; white-space:nowrap; }
+.actor-console { color:var(--muted); }
+.actor-chat { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+.actor-app { border-color:var(--warn); color:var(--warn); }
+.manual-step { border-left:4px solid var(--accent); background:var(--accent-soft); border-radius:0 6px 6px 0; padding:.5rem .75rem; margin:.5rem 0; }
+.manual-head { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; margin:0 0 .35rem; }
+.manual-status { font-size:.85em; font-weight:600; color:var(--warn); }
+.manual-status.ok { color:var(--ok); }
+svg.person { width:16px; height:16px; fill:var(--accent); flex:none; }
+.console-part { margin:.75rem 0 0; }
+.indent { margin-left:1.6rem; }
+label.inline { display:inline-flex; align-items:center; gap:.3rem; margin:.35rem 1rem .35rem 0; }
+.choices { display:grid; grid-template-columns:repeat(auto-fit, minmax(16rem, 1fr)); gap:.75rem; }
+button.choice { display:flex; flex-direction:column; align-items:flex-start; gap:.3rem; text-align:left; padding:.75rem 1rem; }
+button.choice[aria-pressed="true"] { border-color:var(--accent); background:var(--accent-soft); }
+ul.pick-rooms { list-style:none; padding:0; margin:.25rem 0; }
+ul.pick-rooms li { padding:.2rem 0; border-bottom:1px dashed var(--line); }
+.sevs { display:flex; flex-direction:column; }
 /* phone: matrix collapses to app cards */
 .cards { display:none; }
 @media (max-width: 720px) {
+  .connrows { grid-template-columns:1fr 1fr; }
+  .c-room:empty, .c-sevs:empty { display:none; }
+  .c-who, .c-actions { grid-column:1 / -1; }
+  .c-actions { justify-content:flex-start; }
   .matrix-wrap, .legend, .matrix-tools { display:none; }
   .cards { display:block; }
   .savebar button { flex:1; min-height:44px; }

@@ -5,7 +5,10 @@ Everything is a versioned JSON endpoint under `/v1/` with
 rotating the env var), minted by the operator: `python3 -m chat_gateway
 mint-key`. Registering a new app end to end — the four decisions, the registry
 entry, the env vars and how to verify without sending anything —
-is [docs/registering-an-app.md](registering-an-app.md). Full schemas: `GET /docs` (OpenAPI). Stdlib-only Python client:
+is [docs/registering-an-app.md](registering-an-app.md). With the admin console
+on, its *Connect a room* flow is the easiest way to connect an app to a room; the flow
+is described in [the CG-93 spec](superpowers/specs/2026-12-11-admin-connections-design.md).
+Full schemas: `GET /docs` (OpenAPI). Stdlib-only Python client:
 `src/chat_gateway/client.py` (vendor the single file if you prefer).
 
 Set for the examples:
@@ -686,7 +689,7 @@ answer, and the last of the three degrades **cumulatively**: see its row.
 | `admin.auth` | `"key"` or `"open"` — what authenticates `/admin` (CG-91). Present whenever `admin.enabled` is true. A chosen posture is not a fault, so it never degrades and never appears in `reasons`; it exists so a reader of `/healthz` cannot mistake an open console for a locked one | no |
 | `admin.cross_origin_refused` | `/admin/api` requests refused by the same-origin guard since start (CG-91). Counted on its own field because the guard runs before authentication and must not be able to move `last_write_error` | no |
 | `admin.writes` | console writes that landed since start | no |
-| `admin.refused` | console requests refused since start — a bad id, an out-of-band edit, an `inbound_locked` app, a widening without confirmation. A refusal is a guard working | no |
+| `admin.refused` | console write requests refused since start (a refused `/test` or `/verify` is a read and is not counted) — a bad id, an out-of-band edit, an `inbound_locked` app, a widening without confirmation. A refusal is a guard working | no |
 | `admin.last_write_error` | the last refusal or rolled-back write, as an **authored category only** — e.g. `refused: conflict`, `failed: write rolled back (OSError)` — never the message, which can quote admin-supplied text (`service.py:841-845`). The message goes only to the authenticated caller. `null` after a successful write | no |
 | `admin.audit_write_errors` | `admin_audit.jsonl` writes that failed since start. The console keeps working; those actions have no audit line | no |
 | `admin.shadowed_env_names` | secret **names** the console manages in `managed.env` whose **old value is still in the hand-written `.env`** — inert, but live again if `managed.env` is lost. An operator to-do (remove the line by hand), not a fault, and it never appears in `reasons`. The `.env` is read **once, at boot** (`__main__.py:90-91`), so a name leaves this list only after the line is removed **and** the gateway restarts | no |

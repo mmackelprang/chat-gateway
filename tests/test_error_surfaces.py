@@ -613,7 +613,7 @@ def test_the_guard_above_actually_finds_the_construction_sites():
     for _, _, call in _construction_sites():
         per_class[call.func.id] = per_class.get(call.func.id, 0) + 1
     assert per_class == {
-        "ChatApiError": 5, "PubSubError": 1, "UnrecognizedEventError": 4,
+        "ChatApiError": 10, "PubSubError": 1, "UnrecognizedEventError": 4,
         "WebhookDeliveryError": 2,
     }
 
@@ -927,13 +927,24 @@ def test_every_admin_refusal_category_is_a_fixed_known_literal():
     f-string: a category reaches the unauthenticated /healthz (hard rule #2)."""
     from chat_gateway.registry_store import CATEGORIES, category_for
 
+    def name_of(func) -> str | None:
+        # `refuse(` in admin.py; `ctx.refuse(` in admin_connections.py (CG-93).
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            return func.attr
+        return None
+
     seen = 0
-    for node in ast.walk(_tree(SRC / "admin.py")):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in {"refuse", "StoreError"} and node.args):
+    nodes = [*ast.walk(_tree(SRC / "admin.py")),
+             *ast.walk(_tree(SRC / "admin_connections.py"))]
+    for node in nodes:
+        if not (isinstance(node, ast.Call) and name_of(node.func) in {"refuse", "StoreError"}
+                and node.args):
             continue
         status = node.args[0]
-        if not (isinstance(status, ast.Constant) and status.value in {403, 409, 422, 428}):
+        if not (isinstance(status, ast.Constant)
+                and status.value in {403, 409, 422, 428, 429, 503}):
             continue
         cat = node.args[2] if len(node.args) > 2 else next(
             (k.value for k in node.keywords if k.arg == "category"), None)

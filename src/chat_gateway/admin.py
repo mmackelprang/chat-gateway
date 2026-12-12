@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -25,6 +26,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from .admin_audit import AdminAudit
 from .auth import mint_key
+from .connections import RoomDiscovery, SendLimiter, alert_route_lost
 from .delivery import DeliveryLog
 from .inbox import Inbox
 from .managed_secrets import ManagedSecrets
@@ -32,6 +34,9 @@ from .registry import (ADMIN_KEY_ENV, AVATAR_DIR, AVATAR_NAMES, SEVERITIES, App,
                        normalize_avatar)
 from .registry_holder import RegistryHolder
 from .registry_store import RegistryStore, StoreError, category_for, flow_seq
+
+if TYPE_CHECKING:
+    from .heartbeat import HeartbeatStore
 
 KEY_PREFIX = "CHAT_GATEWAY_API_KEY__"
 WEBHOOK_PREFIX = "GOOGLE_CHAT_WEBHOOK_URL__"
@@ -277,6 +282,35 @@ class AdminWiring:
                 "memory_disk_diverged": self.store.memory_disk_diverged}
 
 
+@dataclass
+class _Ctx:
+    """What `build_admin_router` hands `admin_connections.register` (CG-93): the
+    router's wiring plus its closures, exposed rather than duplicated, so the
+    connections endpoints share one copy of every guard."""
+    registry: RegistryHolder
+    store: RegistryStore
+    secrets: ManagedSecrets
+    audit: AdminAudit
+    delivery_log: DeliveryLog
+    adapters: dict
+    heartbeats: Any  # HeartbeatStore | None — read-only here
+    discovery: RoomDiscovery
+    limiter: SendLimiter
+    now_fn: Callable[[], float]
+    require_admin: Callable
+    refuse: Callable
+    run: Callable
+    check_id: Callable
+    check_avatar: Callable
+    managed_name: Callable
+    claim_env_name: Callable
+    guard_inbound: Callable
+    guard_locked_spaces: Callable
+    after_app: Callable
+    app_map: Callable
+    guard_stranded: Callable
+
+
 class _Limiter:
     def __init__(self, now_fn: Callable[[], float]):
         self._now = now_fn
@@ -314,6 +348,9 @@ class AppFields(_Guarded):
     allowed_users: list[str] = Field(default_factory=list)
     unreachable_message: str | None = None
     confirm_app_id: str = ""
+    # CG-93 C9: a route change that leaves the app's dead-man checks with no
+    # alert route asks once; this is the operator's "I understand".
+    confirm_stranded_alerts: bool = False
 
 
 class AppCreate(AppFields):
@@ -359,8 +396,14 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
                        delivery_log: DeliveryLog,
                        inbox: Inbox | None = None,
                        mcp_enabled: bool = False,
-                       now_fn: Callable[[], float] | None = None) -> APIRouter:
-    limiter = _Limiter(now_fn or time.monotonic)
+                       now_fn: Callable[[], float] | None = None,
+                       adapters: dict | None = None,
+                       heartbeats: HeartbeatStore | None = None) -> APIRouter:
+    now_fn = now_fn or time.monotonic
+    limiter = _Limiter(now_fn)
+    adapters = adapters or {}
+    chat_app = adapters.get("app")
+    discovery = RoomDiscovery(getattr(chat_app, "list_spaces", None), now_fn)
     store, secrets, audit = wiring.store, wiring.secrets, wiring.audit
     router = APIRouter(prefix="/admin")
 
@@ -495,12 +538,19 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
                 raise refuse(422, f"routes key{shown} is not one of {', '.join(allowed_keys)}")
             ref(value, f"routes.{key}")
 
-    def guard_inbound(old: App | None, body: AppFields, app_id: str) -> list[str]:
+    def guard_inbound(old: App | None, body: AppFields, app_id: str,
+                      spaces: dict[str, str] | None = None) -> list[str]:
         """Raises StoreError — it runs INSIDE `mutate`, under the store lock,
         where `registry.current` agrees with the file being edited (fix round
         I3.3; closes M1, the guard evaluated against a snapshot that could be
-        swapped before the write landed)."""
-        reasons = widening(old, body, _shape(registry.current)[1])
+        swapped before the write landed).
+
+        `spaces` overrides the live identity -> space map, for a write that
+        creates the identity it grants (CG-93 `/connect`): the live map does
+        not hold it yet, so without the override its space could not count as
+        "identity spaces added"."""
+        reasons = widening(old, body, spaces if spaces is not None
+                           else _shape(registry.current)[1])
         if not reasons:
             return []
         if old is not None and old.inbound_locked:
@@ -538,6 +588,20 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
         apps[app_id] = (bool(body.allow_inbound), bool(old and old[1]),
                         tuple(body.identities))
         return apps, spaces
+
+    def guard_stranded(app_id: str, before: dict, after: dict, confirmed: bool) -> None:
+        """CG-93 C9: warn, do not refuse. Raises StoreError — call it inside
+        `mutate`, like the other guards. A route change that leaves an app with
+        registered dead-man checks without an `alert` (or `default`) route is
+        the CG-76 class of quiet alert loss, so the server asks for an explicit
+        acknowledgement rather than leaving it to the page."""
+        n = len(heartbeats.list_for(app_id)) if heartbeats is not None else 0
+        if n and alert_route_lost(before or {}, after or {}) and not confirmed:
+            checks = f"{n} dead-man check{'' if n == 1 else 's'}"
+            raise StoreError(428, f"{app_id} has {checks}; their alerts would "
+                                  "have nowhere to go and /healthz would report "
+                                  "alerts_undeliverable — confirm to save anyway",
+                             "confirm: stranded alerts", reasons=[checks])
 
     def app_map(target: CommentedMap, body: AppFields, key_env: str | None) -> list[str]:
         """Write `body` into `target` in place; returns the field names written.
@@ -626,8 +690,13 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
                     "recent_deliveries": delivery_log.query(a.app_id, 5),
                     "inbox_pending": (inbox.pending_counts().get(a.app_id, 0)
                                       if inbox is not None else 0),
+                    # CG-93 C9: a count only, so the page can warn before a
+                    # route change; the checks themselves stay per-tenant.
+                    "heartbeat_checks": (len(heartbeats.list_for(a.app_id))
+                                         if heartbeats is not None else 0),
                 } for a in sorted(reg.apps.values(), key=lambda a: a.app_id)
             },
+            "adapters_available": {"app": "app" in adapters, "webhook": "webhook" in adapters},
             "identities": {
                 i.name: {
                     "display": i.display, "avatar": i.avatar, "mode": i.mode,
@@ -700,6 +769,8 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
                                       "action. " + RULE_6)
             widened.extend(guard_inbound(live, body, app_id))
             guard_locked_spaces(after_app(app_id, body), {app_id})
+            guard_stranded(app_id, live.routes if live is not None else {}, body.routes,
+                           body.confirm_stranded_alerts)
             fields.extend(app_map(target, body, None))
 
         run(mutate, sha=body.registry_sha256)
@@ -918,4 +989,17 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
         audit.record("reloaded_from_disk", "registry.yaml", [], client=client)
         return {"registry_sha256": store.sha256}
 
+    # -- connections (CG-93) ---------------------------------------------------
+    # Imported here, not at module top: `admin_connections` imports from this
+    # module, and by now this module is fully loaded.
+    from . import admin_connections
+    ctx = _Ctx(registry=registry, store=store, secrets=secrets, audit=audit,
+               delivery_log=delivery_log, adapters=adapters, heartbeats=heartbeats,
+               discovery=discovery, limiter=SendLimiter(now_fn), now_fn=now_fn,
+               require_admin=require_admin, refuse=refuse, run=run, check_id=check_id,
+               check_avatar=check_avatar, managed_name=managed_name,
+               claim_env_name=claim_env_name, guard_inbound=guard_inbound,
+               guard_locked_spaces=guard_locked_spaces, after_app=after_app,
+               app_map=app_map, guard_stranded=guard_stranded)
+    admin_connections.register(router, ctx)
     return router

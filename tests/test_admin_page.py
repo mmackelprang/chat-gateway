@@ -227,11 +227,12 @@ def _fn(js, head):
     return body[:body.index("\n}\n")]
 
 
-def test_router_knows_the_eight_routes():
+def test_router_knows_every_route():
     js = _js()
     assert "function routeFromHash(" in js
     fn = _fn(js, "function routeFromHash(")
-    for literal in ('"app"', '"identity"', '"room"', '"new-app"', '"new-identity"', '"replace"', '"reveal"', '"board"'):
+    for literal in ('"connections"', '"connect"', '"connection"', '"advanced"', '"board"',
+                    '"app"', '"identity"', '"room"', '"new-app"', '"new-identity"', '"replace"', '"reveal"'):
         assert literal in fn, literal
     for name in ("function navigate(", "function render(", "function guardNavigation(",
                  "function setDirty(", "function notFound(", "function revealView("):
@@ -263,7 +264,9 @@ def test_typed_confirm_is_a_modal_dialog_with_a_gated_verb():
 def test_in_page_wording_and_dialog_shell():
     html = _html()
     assert '<dialog id="confirm"' in html and '<dialog id="shortcuts"' in html
-    for ident in ("nav-board", "nav-new-app", "nav-new-identity", 'id="filter"', 'id="registry-menu"',
+    # CG-93 §4.1: the nav is Connections · Connect a room · Advanced; New app
+    # and New identity moved into the Advanced view's tools row.
+    for ident in ("nav-connections", "nav-connect", "nav-advanced", 'id="filter"', 'id="registry-menu"',
                   "menu-refresh", "menu-reload", "menu-shortcuts", 'id="banners"', 'id="crumbs"',
                   'id="view"', 'id="notices"', 'id="counts"'):
         assert ident in html, ident
@@ -476,7 +479,8 @@ def test_read_app_fields_keeps_the_ordered_identities_rule_and_the_put_body():
                 "allowed_users:", 'unreachable_message: readOptional(form, "unreachable_message")'):
         assert key in fn, key
     save = _fn(js, "function appInspector(")
-    assert 'withInboundConfirm(appId, (c) => write("PUT", "/admin/api/apps/" + encodeURIComponent(appId), Object.assign(readAppFields(form, a), { confirm_app_id: c })))' in save
+    # CG-93 Task 8: through putApp, which composes the inbound and stranded-alerts confirmations
+    assert "putApp(appId, readAppFields(form, a))" in save
 
 
 def test_router_parses_the_query_string():
@@ -499,7 +503,10 @@ def test_identity_and_room_inspectors_and_picker_copy():
     assert "Not granted to any app. Nothing can send as this identity" in js
     assert "?ungrant=" in js and "Consequences" in js
     fn = _fn(js, "function identityInspector(")
-    assert 'write("PUT", url, { avatar: pending })' in fn and '"/admin/api/identities/" + encodeURIComponent(name)' in fn
+    # CG-93 Task 8: the avatar card is shared with the room editor
+    assert 'write("PUT", url, { avatar: pending })' in _fn(js, "function identityAvatarCard(")
+    assert '"/admin/api/identities/" + encodeURIComponent(name)' in _fn(js, "function identityNameRow(")
+    assert "identityNameRow(" in fn and "identityAvatarCard(" in fn
     assert "Delete identity" in js or "deleteIdentity(" in fn
 
 
@@ -530,3 +537,332 @@ def test_stale_page_panel_picks_the_recovery_by_category():
     assert "Refresh view" in fn and "Reload from disk" in fn
     assert "The registry changed since this page loaded. Your edits are kept." in js
     assert "refused: edited outside the console" in fn
+
+
+# --- CG-93 Task 6: navigation, the Connections home, Test / Verify, Advanced --
+
+def test_home_is_connections_and_board_moves_to_advanced():
+    js, html = _js(), _html()
+    route = _fn(js, "function routeFromHash(")
+    assert 'if (!seg.length) return r("connections", {});' in route
+    assert 'seg[0] === "advanced"' in route and 'return r("board", {});' in route
+    href = _fn(js, "function hrefFor(")
+    assert 'case "connections": return "#/";' in href and 'case "board": return "#/advanced";' in href
+    assert 'case "connect": return "#/connect";' in href and '"#/connection/"' in href
+    rnd = _fn(js, "function render(")
+    assert "connections()" in rnd and "board()" in rnd and "loadRooms(false)" in rnd
+    # nav: three entries, in order; New app / New identity moved into Advanced's tools row
+    order = [html.index(f'id="nav-{n}"') for n in ("connections", "connect", "advanced")]
+    assert order == sorted(order)
+    for text in (">Connections<", ">Connect a room<", ">Advanced<"):
+        assert text in html, text
+    assert "nav-new-app" not in html and "nav-new-identity" not in html and "nav-board" not in html
+    tools = _fn(js, "function advancedTools(")
+    assert '"New app"' in tools and '"New identity"' in tools
+    assert "advancedTools()" in _fn(js, "function board(")
+    for name in ("function connections(", "function appConnectionCard(", "function roomRows(",
+                 "async function testRow(", "async function verifyRow(", "async function loadRooms(",
+                 "function readyRooms("):
+        assert name in js, name
+    # spec §4.2 copy
+    for text in ("Nothing is connected yet.", "Not connected to any room", "granted, no route",
+                 "Room name unavailable — discovery failed", "as Chat Gateway", "Webhook URL not set",
+                 "Ready to connect — the Chat Gateway app is in these rooms, nothing posts:",
+                 "A webhook can only be checked by posting — use Test", "Edit this room"):
+        assert text in js, text
+    card = _fn(js, "function appConnectionCard(")
+    assert 'hrefFor("connect") + "?app=" + encodeURIComponent(appId)' in card
+    # room rows ordered by the first severity routed there, unrouted last
+    assert 'const ROW_ORDER = ["alert", "warning", "info", "default"];' in js
+    assert "ROW_ORDER" in _fn(js, "function roomRows(")
+    # Ready to connect excludes every space any identity names
+    ready = _fn(js, "function readyRooms(")
+    assert "state.identities" in ready and ".space" in ready
+    # the page reaches the discovery endpoint with refresh only on Check again
+    assert '"/admin/api/rooms" + (refresh ? "?refresh=1" : "")' in _fn(js, "async function loadRooms(")
+
+
+def test_test_button_is_disabled_for_ten_seconds():
+    fn = _fn(_js(), "async function testRow(")
+    assert '"/admin/api/test"' in fn
+    assert "10000" in fn
+    assert "disabled = true" in fn
+    assert "explain(e)" in fn  # a refusal renders inline in the row, by category
+
+
+def test_verify_only_for_chat_app_identities():
+    js = _js()
+    fn = _fn(js, "async function verifyRow(")
+    assert 'mode === "app"' in fn
+    assert fn.index('mode === "app"') < fn.index('"/admin/api/verify"')
+    assert "explain(e)" in fn
+    # the Verify button itself is only built for a chat-app identity
+    line = _fn(js, "function senderLine(")
+    assert 'i.mode === "app" ?' in line
+
+
+def test_removed_from_room_needs_a_successful_discovery():
+    js = _js()
+    i = js.index("Chat Gateway is no longer in this room")
+    j = js.rfind("rooms.ok", 0, i)
+    assert j != -1 and i - j < 300
+    assert "rooms.available" in js[j - 200:i]
+
+
+def test_new_refusal_categories_have_one_home():
+    fn = _fn(_js(), "function explain(")
+    for cat in ("refused: test too soon", "refused: identity not held",
+                "refused: no chat app", "refused: not a chat-app identity"):
+        assert f'case "{cat}"' in fn, cat
+
+
+def test_row_actions_wrap_on_a_phone():
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    phone = css[css.index("@media (max-width: 720px)"):]
+    assert ".c-actions" in phone
+
+
+def test_result_line_stays_in_the_accessibility_tree_when_empty():
+    """Review fix: a role=status line that is display:none until filled is out of
+    the accessibility tree, so screen readers often never announce the result."""
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    for m in re.finditer(r"\.c-result:empty\s*\{([^}]*)\}", css):
+        assert "display:none" not in m.group(1).replace(" ", "")
+    assert re.search(r"\.c-result:empty\s*\{", css)
+
+
+def test_successful_verify_rereads_discovery():
+    """Spec §4.5: Verify refreshes the server's discovery cache, so the page
+    re-reads /rooms after a 200 and the row state repaints to agree."""
+    fn = _fn(_js(), "async function verifyRow(")
+    ok = fn.index('"/admin/api/verify"')
+    assert "loadRooms(false)" in fn[ok:fn.index("catch (e)")]
+
+
+# --- CG-93 Task 7: the guided Connect a room flow ------------------------------
+
+def test_actor_badges_use_the_three_labels():
+    js = _js()
+    fn = _fn(js, "function actorBadge(")
+    assert '"actor actor-" + kind' in fn
+    assert 'const ACTORS = { console: "Console", chat: "You · in Google Chat", app: "You · in your app" };' in js
+    assert "Waiting for you" in js
+    css = (STATIC / "admin.css").read_text(encoding="utf-8")
+    for cls in (".actor-console", ".actor-chat", ".actor-app"):
+        assert cls in css, cls
+    m = re.search(r"\.manual-step\s*\{([^}]*)\}", css)
+    assert m and "border-left" in m.group(1) and "var(--accent)" in m.group(1)
+
+
+def test_connect_flow_posts_once_to_connect():
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert fn.count('"/admin/api/connect"') == 1 and js.count('"/admin/api/connect"') == 1
+    # a room joined seconds ago is not refused from the server's 60 s cache
+    assert "loadRooms(true)" in fn
+    assert fn.index("loadRooms(true)") < fn.index('"/admin/api/connect"')
+    # a widening 428 is the typed confirm; both confirmations ride the resubmit
+    assert "typedConfirm(" in fn and "confirm_app_id" in fn and "confirm_stranded_alerts" in fn
+    # refusals land at their step, through explain() / the stale panel
+    step = _fn(js, "function connectStepFor(")
+    for cat in ("refused: already connected", "refused: not in room", "refused: discovery failed",
+                "refused: no chat app", "refused: bad space", "refused: already exists"):
+        assert f'"{cat}"' in step, cat
+    assert "showFormError(" in fn  # the stale panel, or explain()'s words
+    for cat in ("refused: already connected", "refused: already exists"):
+        assert f'case "{cat}"' in _fn(js, "function explain("), cat
+    # the home screen's Test logic is shared, not copied
+    assert "testControls(" in fn and "testControls(" in _fn(js, "function senderLine(")
+
+
+def test_key_step_precedes_test_for_new_apps():
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert "r.key ? [keyStep, testStep] : [testStep, keyStep]" in fn
+    assert "This is the only time it is shown." in fn
+    assert "already has a key; nothing to do in the app" in fn
+    # the reveal panel's pieces are reused, not forked
+    assert "reveal(r, true)" in fn
+    assert js.count('"MCP client config"') == 1
+
+
+def test_webhook_url_field_is_cleared_after_save():
+    """Hard rule #2: the URL is read once, at submit, never kept in page state,
+    and the field is emptied as soon as the request returns, success or not."""
+    js = _js()
+    fn = _fn(js, "function connectFlow(")
+    assert 'type: "password"' in fn[fn.index("const urlInput"):][:300]
+    assert 'autocomplete: "off"' in fn[fn.index("const urlInput"):][:300]
+    assert fn.count("urlInput.value") <= 4
+    assert "webhook_url: urlInput.value" in fn
+    assert re.search(r"finally\s*\{\s*urlInput\.value = \"\";", fn)
+    assert "d.webhook_url" not in js and "webhookUrl" not in js
+
+
+def test_stranded_alerts_needs_a_tick():
+    js = _js()
+    tick = _fn(js, "async function tickConfirm(")
+    assert 'type: "checkbox"' in tick and "verbBtn.disabled = !box.checked" in tick
+    fn = _fn(js, "function connectFlow(")
+    # CG-93 Task 8: the dialog is shared (strandedConfirm), not forked
+    assert "e.category === STRANDED" in fn and "strandedConfirm(" in fn
+    assert "tickConfirm(" in _fn(js, "function strandedConfirm(")
+    assert "confirm_stranded_alerts = true" in fn
+
+
+def test_changing_the_app_resets_steps_4_and_5():
+    """Review fix 1: step 4's defaults belong to the chosen app (new vs
+    existing, and which one). A different app recomputes them and walks
+    steps 4 and 5 again instead of submitting the previous app's set."""
+    fn = _fn(_js(), "function connectFlow(")
+    chosen = fn[fn.index("function appChosen("):]
+    chosen = chosen[:chosen.index("\n  }\n")]
+    assert "d.chosenFor === appKey()" in chosen
+    assert "d.sevsFor = null" in chosen and "d.repliesFor = null" in chosen
+    assert "d.done.delete(4)" in chosen and "d.done.delete(5)" in chosen
+    assert "if (n === 1) appChosen();" in fn
+    assert 'const appKey = () => d.appMode + ":" + appId();' in fn
+    assert "if (d.sevsFor === appKey()) return;" in fn and "if (d.repliesFor === appKey()) return;" in fn
+
+
+def test_a_submit_that_returns_after_leaving_never_paints_or_drops_a_key():
+    """Review fix 2: Discard during the POST nulls connectDraft; the orphaned
+    submit must not paint the flow over the new page, and a minted key goes
+    to the key panel rather than being lost."""
+    fn = _fn(_js(), "function connectFlow(")
+    sub = fn[fn.index("async function submit("):]
+    post = sub.index('"/admin/api/connect"')
+    guard = sub.index("if (connectDraft !== d) {\n", post)
+    assert "if (r && r.key) showKey(r);" in sub[guard:guard + 300]
+    assert guard < sub.index("d.result = r;")
+    # no confirm dialog over another page, and nothing sent after leaving mid-check
+    assert "if (connectDraft !== d) throw e;" in sub
+    assert sub.index("if (connectDraft !== d) return;") < post
+
+
+# --- CG-93 Task 8: the room editor and Disconnect -----------------------------
+
+def test_room_editor_has_two_saves():
+    """Spec §4.4, C10: one Save per section, each ONE existing endpoint call —
+    severities through PUT /api/apps/<id>, the sender through
+    PUT /api/identities/<name>. Never a chained write."""
+    js = _js()
+    assert "The room editor is not built yet." not in js  # Task 6's placeholder is gone
+    ed = _fn(js, "function connectionEditor(")
+    # severities: the shared move semantics, saved through the one stranded-aware PUT
+    assert "severityChoices(" in ed and "severityChoices(" in _fn(js, "function connectFlow(")
+    assert "putApp(appId, {" in ed and '"Save severities"' in ed
+    for key in ("identities: a.identities.slice()", "routes: routesAfter()", "allow_inbound: a.allow_inbound", "allowed_users:"):
+        assert key in ed, key
+    assert "callback_url" not in ed and "unreachable_message" not in ed  # omitted = unchanged
+    # C8: a newly checked severity routes to the first identity in the room by name
+    assert "names.slice().sort()" in ed
+    # sender: the CG-92 pieces, each its own save
+    assert "identityNameRow(" in ed and "identityAvatarCard(" in ed
+    assert "identityNameRow(" in _fn(js, "function identityInspector(") and "identityAvatarCard(" in _fn(js, "function identityInspector(")
+    assert 'write("PUT", url, { display: input.value.trim() })' in _fn(js, "function identityNameRow(")
+    assert 'write("PUT", url, { avatar: pending })' in _fn(js, "function identityAvatarCard(")
+    # replies: one line linking to the app's settings
+    assert "repliesLine(appId, a)" in ed and 'hrefFor("app", appId)' in ed
+    # the editor itself never writes the disconnect; it opens the dialog
+    assert '"/admin/api/disconnect"' not in ed and "disconnectDialog(appId, space)" in ed
+    # locked: severities stay editable, Disconnect is disabled with the reason
+    assert "disabled: !!a.inbound_locked" in ed and "FILE_EDIT" in ed
+    # the draft is page memory only and is dropped when the route leaves
+    assert 'if (name !== "connection") editorDraft = null;' in _fn(js, "function render(")
+
+
+def test_webhook_sender_copy_says_chat_is_unchanged():
+    js = _js()
+    ed = _fn(js, "function connectionEditor(")
+    assert "WEBHOOK_SENDER_NOTE" in ed and "CHAT_APP_SENDER_NOTE" in ed
+    assert ('const WEBHOOK_SENDER_NOTE = "The display name and avatar recorded here do not change what Chat shows — '
+            'those are fixed in the webhook\'s own dialog in Google Chat. Only Replace webhook… changes the sender Chat shows.";') in js
+    assert 'const CHAT_APP_SENDER_NOTE = "Sent as the Chat Gateway app; its name and icon are set in Google Cloud, not here.";' in js
+    assert 'hrefFor("replace", n)' in ed and "replaceReasonFor(n)" in ed
+    assert "replaceReasonFor(name)" in _fn(js, "function identityInspector(")
+
+
+def test_disconnect_uses_the_atomic_endpoint():
+    """Spec §4.4, C6, C9: one POST /admin/api/disconnect after a typed confirm
+    naming the severities left without a route; never PUT-then-DELETE."""
+    js = _js()
+    fn = _fn(js, "async function disconnectDialog(")
+    assert js.count('"/admin/api/disconnect"') == 1 and '"/admin/api/disconnect"' in fn
+    assert "/delete" not in fn and '"PUT"' not in fn
+    assert "typedConfirm(" in fn and "expected: appId" in fn
+    for key in ("app_id: appId", "space", "delete_unheld_identities: del", "confirm_app_id: typed", "confirm_stranded_alerts: ack"):
+        assert key in fn, key
+    assert "withStrandedConfirm(" in fn
+    # the intro names what is left without a route; the C9 warning is computed from state
+    assert "left without a route" in fn and "heartbeat_checks" in fn
+    assert "their alerts would have nowhere to go and /healthz would report alerts_undeliverable" in fn
+    # the unheld-identity checkbox, default checked, only when one exists
+    assert 'type: "checkbox", checked: true' in fn and "unheld.length" in fn
+    assert "The Chat Gateway app stays in the room; remove it in Google Chat if nothing else posts there." in fn
+    # success: back home with a notice naming removed / deleted / kept
+    assert 'hrefFor("connections")' in fn
+    for word in ("r.removed", "r.deleted", "r.kept"):
+        assert word in fn, word
+    assert "\" set in the gateway's process environment — remove \"" in fn
+    # the typed confirm grew an optional extra block (the checkbox), nothing else
+    assert "extra" in _fn(js, "async function typedConfirm(")
+    # reachable from the room row's menu, disabled for a locked app
+    line = _fn(js, "function senderLine(")
+    assert '"Disconnect…"' in line and "disconnectDialog(appId, row.space)" in line
+    assert 'case "refused: not connected"' in _fn(js, "function explain(")
+
+
+def test_app_inspector_handles_stranded_alerts():
+    """C9: every PUT that can 428 `confirm: stranded alerts` goes through one
+    helper — the tick dialog, then the same body with the acknowledgement —
+    composed with the inbound typed confirm."""
+    js = _js()
+    put = _fn(js, "function putApp(")
+    assert "withInboundConfirm(appId, (c) => withStrandedConfirm(appId, (ack) =>" in put
+    assert '"/admin/api/apps/" + encodeURIComponent(appId)' in put
+    assert "confirm_app_id: c, confirm_stranded_alerts: ack" in put
+    assert js.count('write("PUT", "/admin/api/apps/"') == 1  # the one PUT site
+    assert "putApp(appId, readAppFields(form, a))" in _fn(js, "function appInspector(")
+    ws = _fn(js, "async function withStrandedConfirm(")
+    assert "e.category !== STRANDED" in ws and "strandedConfirm(" in ws and "send(true)" in ws
+    assert 'const STRANDED = "confirm: stranded alerts";' in js
+    assert "tickConfirm(" in _fn(js, "function strandedConfirm(")
+    # the inbound helper never answers a stranded 428 with a typed id
+    assert "e.category === STRANDED" in _fn(js, "async function withInboundConfirm(")
+    # the connect flow reuses the same dialog rather than forking it
+    assert "strandedConfirm(" in _fn(js, "function connectFlow(") and js.count("tickConfirm(") == 2  # definition + strandedConfirm
+
+
+def test_disconnect_never_claims_to_delete_a_secret_it_keeps():
+    """Final review: only a managed secret is deleted with its identity. A URL
+    in the hand-written .env outlives it, and the dialog and notice say so."""
+    fn = _fn(_js(), "async function disconnectDialog(")
+    # the "also delete" label names a managed secret only for a managed source
+    assert 'state.identities[n].secret_source === "managed"' in fn
+    assert 'state.identities[n].secret_source === ".env"' in fn
+    assert "\"'s webhook URL stays\" : \"'s webhook URLs stay\"" in fn
+    assert "\" in the hand-written .env — remove \"" in fn and "\" there by hand.\"" in fn
+    assert "and the managed webhook secret" in fn and "andList(managed)" in fn
+    # the notice lists orphaned_env names beside kept, plural-correct
+    assert "r.orphaned_env" in fn
+    assert "(r.orphaned_env.length === 1 ? \"its value stays\" : \"their values stay\")" in fn
+    assert "(r.kept.length === 1 ? \"its webhook URL is\" : \"their webhook URLs are\")" in fn
+    assert "Kept: \" + r.kept.join(\", \") + \" — its webhook URL" not in fn
+    assert "sticky: r.kept.length > 0 || r.orphaned_env.length > 0" in fn
+
+
+def test_dead_man_check_count_is_plural_correct():
+    fn = _fn(_js(), "async function disconnectDialog(")
+    assert '" dead-man check" + (checks === 1 ? "" : "s")' in fn
+    assert '" dead-man checks;' not in fn
+
+
+def test_severities_save_repaints_only_if_the_page_did_not_move():
+    ed = _fn(_js(), "function connectionEditor(")
+    save = ed[ed.index('sevSave.addEventListener("click"'):]
+    save = save[:save.index("\n  });\n")]
+    assert "const at = routeKey(window.location.hash);" in save
+    assert save.index("const at = routeKey(window.location.hash);") < save.index("await putApp(")
+    assert "if (routeKey(window.location.hash) === at) rerender();" in save
+    assert 'routeFromHash().name === "connection"' not in save

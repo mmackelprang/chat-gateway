@@ -640,6 +640,19 @@ identity `aitrader` holds has `space:` written** in the box's registry.
 5. Verify `/healthz` shows `admin.enabled: true`, then open `/admin`.
 6. Record the run in §10.
 
+**The console's home is Connections, since CG-93 (2026-12-11).** Rooms are
+connected with *Connect a room*; the CG-92 grant matrix is under *Advanced*. The
+flow and its decisions have one home:
+[`docs/superpowers/specs/2026-12-11-admin-connections-design.md`](../superpowers/specs/2026-12-11-admin-connections-design.md).
+What an operator must know: the **Chat-app sender path** needs
+`GOOGLE_APPLICATION_CREDENTIALS` (the service account) in the gateway's
+environment, otherwise only the webhook path is offered. The one manual step in
+Google Chat is adding the "Chat Gateway" app to the room (or creating the
+webhook there). ⚠ Room discovery and Verify use `ChatApiAdapter.list_spaces` and
+`get_space`, which are **LIVE-UNVERIFIED**; the first FamilyWorkspace connection
+is their first live round trip. Merged is not in effect until the box is rebuilt
+(§4); record the run in §10.
+
 **Open-mode steps (CG-91, spec `2026-10-16-admin-open-mode-design.md` §7), after
 the above:**
 
