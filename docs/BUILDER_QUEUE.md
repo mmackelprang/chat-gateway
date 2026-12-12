@@ -1753,9 +1753,10 @@ ONE AND NOT THE OTHER.** If you change a row's status or a claim it makes, chang
 here, at the head of the thing it governs, 2026-08-11, after the mistake was made
 twice in one day.
 
-⚠ **~~FOUR~~ ~~SIX~~ EIGHT ROWS BREAK THAT PATTERN AND HAVE NO DETAIL SECTION:
+⚠ **~~FOUR~~ ~~SIX~~ ~~EIGHT~~ NINE ROWS BREAK THAT PATTERN AND HAVE NO DETAIL SECTION:
 CG-82, CG-83, CG-84, CG-85 — and CG-86 and CG-87, added 2026-08-31, and CG-88
-and CG-89, added later the same day.** Their table cells **are** their canonical write-up; there is nothing
+and CG-89, added later the same day — and CG-93, added 2026-12-11, whose home
+is its spec, `docs/superpowers/specs/2026-12-11-admin-connections-design.md`.** Their table cells **are** their canonical write-up; there is nothing
 below to keep in sync and nothing is missing. Said explicitly because a reader
 who has just been told every row lives in two places will otherwise go looking
 for a section that was never written, and conclude the row is incomplete. The

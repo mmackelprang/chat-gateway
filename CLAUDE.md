@@ -324,6 +324,8 @@ different machines, not a delta.
   | **`pubsub.pull()`'s `_undecodable` branches** | malformed-payload handling. Nothing on the live subscription was malformed, so both stay reasoned-about. |
   | **`SubscriberLoop`'s long-run thread behaviour** | not a branch at all — no multi-hour live run has happened. |
   | **whether `messageReplyOption` is required at all** (webhook threading) | not a branch either — an unisolated *variable*. All three live threading variants included it, so "either `threadKey` location suffices" is only proven *given* it is present. The fourth variant was never run. |
+  | **`ChatApiAdapter.list_spaces()`** (CG-93) | **every** branch — success, `nextPageToken` pagination and its 50-page cap, the DM / `spaceType` filter, non-200, transport error. Never called against Google; written from the `spaces.list` docs and exercised only against a fake transport. |
+  | **`ChatApiAdapter.get_space()`** (CG-93) | **every** branch — including whether Google answers **403 or 404** for a room the app is not in, which is what the console's "not in room" reading rests on (both are read that way today). Never called against Google. |
 
   **Scope of this table: every surface where behaviour against Google is not
   established — not "code branches".** Two rows are not branches at all, and

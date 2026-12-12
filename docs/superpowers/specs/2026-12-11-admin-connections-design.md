@@ -328,7 +328,8 @@ Discovery (C2). Calls the new `ChatApiAdapter.list_spaces()` (`spaces.list`,
 paginated, filtered to `spaceType = "SPACE"`), cached 60 s in process;
 `?refresh=1` bypasses the cache. Returns, per room: `space`, `display_name`,
 and joined from the registry: `identities` naming it, `apps` posting there,
-`locked_by`. Plus `ok`, `checked_at`, and on failure `error` (the
+`locked_by`. Plus `ok`, `checked_at` (ISO-8601 UTC, the last successful
+list), and on failure `error` (the
 `ChatApiError` text — gateway-authored, CG-29 rules) with the last good list,
 if any, marked stale. Returns `{"available": false, "reason": …}` when there is
 no `"app"` adapter. Room names are not secret; they are only ever served
@@ -372,13 +373,19 @@ secrets, in the same `run()`. Refusals: `inbound_locked` app → 403 *file
 edit*; missing typed confirm → 428; stranded dead-man checks without the
 acknowledgement → 428 with the check count; a webhook URL set in the process
 environment cannot be removed (the existing `managed_name` refusal) → the
-identity is kept and the response says so. Audited by names.
+identity is kept and the response says so (`kept`). A deleted identity whose
+URL lives in the hand-written `.env` is not the gateway's to remove: the
+identity goes, and the response names the variable — never its value — in
+`orphaned_env` so the operator can remove it by hand. Audited by names.
 
 ### 5.7 `/healthz`
 
 **No change.** Discovery and verify are on-demand console reads, not
 background loops; a failure is shown where it happens. (Rule #5 concerns
-reporting real state; nothing here runs unobserved.)
+reporting real state; nothing here runs unobserved.) A refusal of `/test` or
+`/verify` is a refused *read*, so it moves neither `admin.refused` nor
+`admin.last_write_error`, which describe registry writes; `/connect` and
+`/disconnect` refusals are refused writes and are counted.
 
 ## 6. What is left to the builder
 
