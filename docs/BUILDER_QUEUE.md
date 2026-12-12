@@ -1756,12 +1756,12 @@ twice in one day.
 ⚠ **~~FOUR~~ ~~SIX~~ ~~EIGHT~~ NINE ROWS BREAK THAT PATTERN AND HAVE NO DETAIL SECTION:
 CG-82, CG-83, CG-84, CG-85 — and CG-86 and CG-87, added 2026-08-31, and CG-88
 and CG-89, added later the same day — and CG-93, added 2026-12-11, whose home
-is its spec, `docs/superpowers/specs/2026-12-11-admin-connections-design.md`.** Their table cells **are** their canonical write-up; there is nothing
+is its spec, `docs/superpowers/specs/2026-12-11-admin-connections-design.md`.** For the first eight, the table cell **is** the canonical write-up; for CG-93 the spec is, and the cell only points at it. Either way there is nothing
 below to keep in sync and nothing is missing. Said explicitly because a reader
 who has just been told every row lives in two places will otherwise go looking
 for a section that was never written, and conclude the row is incomplete. The
 convention drifted on 2026-08-10 when CG-82 and CG-83 were filed table-only;
-CG-84, CG-85, CG-86, CG-87, CG-88 and CG-89 follow it rather than reopening the question. ⚠ **The last two were added to the headline count and NOT to this sentence, and that was caught in pre-merge review — the second list in the paragraph about keeping two copies in sync, out of sync with the first.**
+CG-84, CG-85, CG-86, CG-87, CG-88, CG-89 and CG-93 follow it rather than reopening the question. ⚠ **The last two were added to the headline count and NOT to this sentence, and that was caught in pre-merge review — the second list in the paragraph about keeping two copies in sync, out of sync with the first.**
 ⚠ **The count in this sentence went stale the instant CG-86 landed** — which is
 the defect the paragraph above warns about, arriving in the paragraph that warns
 about it. Corrected in the same commit that caused it; a later reader adding a
