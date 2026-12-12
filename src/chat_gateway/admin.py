@@ -597,10 +597,11 @@ def build_admin_router(registry: RegistryHolder, wiring: AdminWiring, *,
         acknowledgement rather than leaving it to the page."""
         n = len(heartbeats.list_for(app_id)) if heartbeats is not None else 0
         if n and alert_route_lost(before or {}, after or {}) and not confirmed:
-            raise StoreError(428, f"{app_id} has {n} dead-man checks; their alerts would "
+            checks = f"{n} dead-man check{'' if n == 1 else 's'}"
+            raise StoreError(428, f"{app_id} has {checks}; their alerts would "
                                   "have nowhere to go and /healthz would report "
                                   "alerts_undeliverable — confirm to save anyway",
-                             "confirm: stranded alerts", reasons=[f"{n} dead-man checks"])
+                             "confirm: stranded alerts", reasons=[checks])
 
     def app_map(target: CommentedMap, body: AppFields, key_env: str | None) -> list[str]:
         """Write `body` into `target` in place; returns the field names written.

@@ -1358,12 +1358,13 @@ function connectionEditor(appId, seg) {
   };
   sevSave.addEventListener("click", async () => {
     sevInline.hidden = true; sevSave.disabled = true;
+    const at = routeKey(window.location.hash); // repaint only the page this save belongs to
     try {
       await putApp(appId, { identities: a.identities.slice(), routes: routesAfter(), allow_inbound: a.allow_inbound,
         allowed_users: (a.allowed_users || []).slice() });
       editorDraft = null; setDirty(false);
       toast("Saved what goes to " + room + " for " + appId + ". Live now.");
-      if (routeFromHash().name === "connection") rerender();
+      if (routeKey(window.location.hash) === at) rerender();
     } catch (e) {
       if (!showFormError(e, sevInline)) fail(e);
       syncSevs();
@@ -1437,16 +1438,21 @@ async function disconnectDialog(appId, space) {
     + (unrouted.length ? andList(unrouted) + (unrouted.length === 1 ? " is" : " are") + " left without a route: /v1/notify returns 503 for "
       + (unrouted.length === 1 ? "it." : "them.") : "No severity is left without a route.");
   const reasons = [];
-  if (stranded) reasons.push(appId + " has " + checks + " dead-man checks; their alerts would have nowhere to go and /healthz would report alerts_undeliverable.");
+  if (stranded) reasons.push(appId + " has " + checks + " dead-man check" + (checks === 1 ? "" : "s") + "; their alerts would have nowhere to go and /healthz would report alerts_undeliverable.");
   if (names.some((n) => state.identities[n].mode === "app")) reasons.push("The Chat Gateway app stays in the room; remove it in Google Chat if nothing else posts there.");
   // Offered only when no other app holds a sender being dropped; default checked.
   const box = unheld.length ? el("input", { type: "checkbox", checked: true }) : null;
-  // A URL set in the process environment cannot be removed from here: the
-  // server keeps that identity (un-granted) and says so; the label says it first.
+  // Only a managed secret is the gateway's to delete. A URL set in the process
+  // environment cannot be removed from here: the server keeps that identity
+  // (un-granted) and says so. A URL in the hand-written .env outlives its
+  // identity: the server deletes the identity and names the variable. The
+  // label says both first.
   const inProcess = unheld.filter((n) => state.identities[n].mode === "webhook" && state.identities[n].secret_source === "process");
-  const webhookSecret = unheld.some((n) => state.identities[n].mode === "webhook" && !inProcess.includes(n));
-  const extra = box ? el("label", {}, box, " Also delete " + andList(unheld) + (webhookSecret ? " and the managed webhook secret" + (unheld.length === 1 ? "" : "s") : "")
+  const managed = unheld.filter((n) => state.identities[n].mode === "webhook" && state.identities[n].secret_source === "managed");
+  const inEnvFile = unheld.filter((n) => state.identities[n].mode === "webhook" && state.identities[n].secret_source === ".env");
+  const extra = box ? el("label", {}, box, " Also delete " + andList(unheld) + (managed.length ? " and the managed webhook secret" + (managed.length === 1 ? "" : "s") + " of " + andList(managed) : "")
     + " — no other app holds " + (unheld.length === 1 ? "it" : "them") + "."
+    + (inEnvFile.length ? " " + andList(inEnvFile) + (inEnvFile.length === 1 ? "'s webhook URL stays" : "'s webhook URLs stay") + " in the hand-written .env — remove " + (inEnvFile.length === 1 ? "it" : "them") + " there by hand." : "")
     + (inProcess.length ? " " + andList(inProcess) + " will be kept: " + (inProcess.length === 1 ? "its" : "their") + " webhook URL is set in the gateway's process environment." : "")) : null;
   const typed = await typedConfirm({ title: "Disconnect " + appId + " from " + room + "?", intro, reasons, extra,
     expected: appId, verb: "Disconnect", tone: "danger" });
@@ -1459,10 +1465,12 @@ async function disconnectDialog(appId, space) {
   } catch (e) { fail(e); return; }
   const parts = ["Disconnected " + appId + " from " + room + ".", "Removed: " + r.removed.join(", ") + "."];
   if (r.deleted.length) parts.push("Deleted: " + r.deleted.join(", ") + ".");
-  if (r.kept.length) parts.push("Kept: " + r.kept.join(", ") + " — its webhook URL is set in the gateway's process environment — remove it there.");
+  if (r.kept.length) parts.push("Kept: " + r.kept.join(", ") + " — " + (r.kept.length === 1 ? "its webhook URL is" : "their webhook URLs are") + " set in the gateway's process environment — remove " + (r.kept.length === 1 ? "it" : "them") + " there.");
+  r.orphaned_env = r.orphaned_env || [];
+  if (r.orphaned_env.length) parts.push("Still in the hand-written .env: " + r.orphaned_env.join(", ") + " — " + (r.orphaned_env.length === 1 ? "its value stays" : "their values stay") + " there until you remove " + (r.orphaned_env.length === 1 ? "it" : "them") + " by hand.");
   editorDraft = null; setDirty(false);
   navigate(hrefFor("connections"));
-  notify(parts.join(" "), { sticky: r.kept.length > 0 });
+  notify(parts.join(" "), { sticky: r.kept.length > 0 || r.orphaned_env.length > 0 });
 }
 
 // ------------------------------------------------------------ app form ---

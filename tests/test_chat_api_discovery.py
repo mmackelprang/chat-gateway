@@ -66,3 +66,23 @@ def test_list_spaces_transport_error_raises_chat_api_error():
         _adapter(handler).list_spaces()
     assert "ConnectError" in str(ei.value)
     assert "boom-secret" not in str(ei.value)
+
+
+def test_list_spaces_non_200_names_the_status_never_the_body():
+    with pytest.raises(ChatApiError) as ei:
+        _adapter(lambda r: httpx.Response(403, text="SECRETBODY")).list_spaces()
+    assert str(ei.value) == "Chat API list_spaces failed: HTTP 403 Forbidden"
+
+
+def test_list_spaces_stops_at_the_page_cap():
+    """A server that always answers a nextPageToken must not loop forever."""
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"spaces": [], "nextPageToken": f"t{len(seen)}"})
+
+    with pytest.raises(ChatApiError) as ei:
+        _adapter(handler).list_spaces()
+    assert len(seen) == 50
+    assert str(ei.value) == "Chat API list_spaces failed: more than 50 pages of spaces"

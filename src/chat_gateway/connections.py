@@ -2,7 +2,9 @@
 
 No Google calls here (hard rule #3): discovery takes an injected ``list_fn``
 that wraps ``ChatApiAdapter.list_spaces``. No threads; time comes from an
-injected clock so tests need no sleeping.
+injected clock so tests need no sleeping. The admin endpoints are sync, so
+FastAPI runs them on a threadpool: each stateful class here takes a lock around
+its read-then-write.
 
 This module deliberately does not import ``admin`` (which will import this one);
 the identity-id rule is restated below and pinned against ``admin.ID_RE`` by a
@@ -11,8 +13,9 @@ test.
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .errors import describe_exception
 from .notifications import format_timestamp
@@ -63,16 +66,21 @@ class RoomDiscovery:
     """TTL cache over the rooms the Chat app is a member of.
 
     On failure the last good list is kept and marked stale; the error is
-    ``describe_exception`` output only (hard rule #2).
+    ``describe_exception`` output only (hard rule #2). ``now_fn`` is the
+    monotonic clock the TTL is measured on; ``wall_fn`` stamps ``checked_at``
+    as ISO-8601 UTC, which is what a reader of the answer can use.
     """
 
     def __init__(self, list_fn: Callable[[], list[dict]] | None,
-                 now_fn: Callable[[], float], ttl_s: float = 60.0):
+                 now_fn: Callable[[], float], ttl_s: float = 60.0,
+                 wall_fn: Callable[[], datetime] | None = None):
         self._list_fn = list_fn
         self._now = now_fn
+        self._wall = wall_fn or (lambda: datetime.now(timezone.utc))
         self._ttl = ttl_s
+        self._lock = threading.Lock()
         self._rooms: list[dict] = []
-        self._checked_at: float | None = None
+        self._checked_at: str | None = None
         self._error: str | None = None
         self._fetched_at: float | None = None
 
@@ -86,31 +94,36 @@ class RoomDiscovery:
                 "rooms": [dict(r) for r in self._rooms]}
 
     def get(self, refresh: bool = False) -> dict:
-        if self._list_fn is None:
+        # Held across the fetch on purpose: concurrent callers past the TTL
+        # wait for one list call rather than each making their own.
+        with self._lock:
+            if self._list_fn is None:
+                return self._view()
+            now = self._now()
+            fresh = self._fetched_at is not None and now - self._fetched_at < self._ttl
+            if fresh and not refresh:
+                return self._view()
+            try:
+                rooms = self._list_fn()
+            except Exception as exc:  # any failure, incl. a malformed 200 (ValueError/KeyError)
+                self._error = describe_exception(exc)
+            else:
+                self._rooms = [dict(r) for r in rooms]
+                self._checked_at = self._wall().astimezone(timezone.utc).isoformat()
+                self._error = None
+            self._fetched_at = now
             return self._view()
-        now = self._now()
-        fresh = self._fetched_at is not None and now - self._fetched_at < self._ttl
-        if fresh and not refresh:
-            return self._view()
-        try:
-            rooms = self._list_fn()
-        except Exception as exc:  # any failure, incl. a malformed 200 (ValueError/KeyError)
-            self._error = describe_exception(exc)
-        else:
-            self._rooms = [dict(r) for r in rooms]
-            self._checked_at = now
-            self._error = None
-        self._fetched_at = now
-        return self._view()
 
     def names(self) -> dict[str, str]:
-        return {r["space"]: r.get("display_name", "") for r in self._rooms}
+        with self._lock:
+            return {r["space"]: r.get("display_name", "") for r in self._rooms}
 
     def mark(self, space: str, present: bool, display_name: str = "") -> None:
         """Write a verified fact through the cache."""
-        self._rooms = [r for r in self._rooms if r["space"] != space]
-        if present:
-            self._rooms.append({"space": space, "display_name": display_name})
+        with self._lock:
+            self._rooms = [r for r in self._rooms if r["space"] != space]
+            if present:
+                self._rooms.append({"space": space, "display_name": display_name})
 
 
 class SendLimiter:
@@ -120,11 +133,13 @@ class SendLimiter:
         self._now = now_fn
         self._window = window_s
         self._last: dict[tuple[str, str], float] = {}
+        self._lock = threading.Lock()
 
     def allow(self, app_id: str, identity: str) -> bool:
-        now = self._now()
-        last = self._last.get((app_id, identity))
-        if last is not None and now - last < self._window:
-            return False
-        self._last[(app_id, identity)] = now
-        return True
+        with self._lock:  # two concurrent tests must not both pass the check
+            now = self._now()
+            last = self._last.get((app_id, identity))
+            if last is not None and now - last < self._window:
+                return False
+            self._last[(app_id, identity)] = now
+            return True

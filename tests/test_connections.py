@@ -1,6 +1,8 @@
 """CG-93: pure helpers and the room-discovery cache."""
 from __future__ import annotations
 
+import threading
+import time
 from datetime import datetime, timezone
 
 from chat_gateway.admin import ID_RE
@@ -68,10 +70,12 @@ def test_discovery_caches_for_ttl_and_refresh_bypasses():
         calls.append(1)
         return _rooms("a")
 
-    d = RoomDiscovery(list_fn, clock, ttl_s=60.0)
+    wall = datetime(2026, 12, 11, 21, 4, 5, tzinfo=timezone.utc)
+    d = RoomDiscovery(list_fn, clock, ttl_s=60.0, wall_fn=lambda: wall)
     first = d.get()
     assert first["ok"] and first["stale"] is False and first["error"] is None
-    assert first["checked_at"] == 1000.0 and first["rooms"] == _rooms("a")
+    assert first["checked_at"] == "2026-12-11T21:04:05+00:00"
+    assert first["rooms"] == _rooms("a")
     d.get()
     assert len(calls) == 1
     clock.t += 61
@@ -133,3 +137,45 @@ def test_send_limiter_window():
     assert lim.allow("fw", "other") is True
     clock.t += 10
     assert lim.allow("fw", "id") is True
+
+
+def _race(fn, n=8):
+    """Start n threads on one barrier; return each call's result."""
+    gate, out = threading.Barrier(n), []
+
+    def run():
+        gate.wait()
+        out.append(fn())
+
+    threads = [threading.Thread(target=run) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+
+
+class _SlowReads(dict):
+    def get(self, *a):
+        value = super().get(*a)
+        time.sleep(0.01)  # widens the read-then-write window a lock must close
+        return value
+
+
+def test_send_limiter_is_safe_under_concurrent_calls():
+    lim = SendLimiter(Clock(), window_s=10.0)
+    lim._last = _SlowReads()
+    assert _race(lambda: lim.allow("a", "i")).count(True) == 1
+
+
+def test_discovery_lists_once_under_concurrent_gets():
+    calls = []
+
+    def list_fn():
+        calls.append(1)
+        time.sleep(0.01)
+        return _rooms("a")
+
+    d = RoomDiscovery(list_fn, Clock())
+    _race(d.get)
+    assert len(calls) == 1

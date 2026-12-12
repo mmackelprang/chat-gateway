@@ -53,6 +53,9 @@ from ..registry import Identity
 
 CHAT_API = "https://chat.googleapis.com/v1"
 CHAT_SCOPE = "https://www.googleapis.com/auth/chat.bot"
+#: `list_spaces` page cap (x pageSize 1000). The refusal message spells the
+#: number as a literal so tests/test_error_surfaces.py can read it; change both.
+LIST_SPACES_MAX_PAGES = 50
 
 TokenProvider = Callable[[], str]
 
@@ -224,13 +227,14 @@ class ChatApiAdapter:
         and exercised only against a fake transport; no real Google response
         has been observed. Scope: app authentication with the existing
         `chat.bot` scope — with app auth the call returns only spaces the app
-        is in. Follows `nextPageToken` (pageSize=1000). Direct messages are
-        dropped. Failure shape matches `send()`: transport error -> type name,
+        is in. Follows `nextPageToken` (pageSize=1000), at most
+        `LIST_SPACES_MAX_PAGES` pages: a server that never stops answering a
+        token is an error, not a loop. Direct messages are dropped. Failure shape matches `send()`: transport error -> type name,
         non-200 -> `HTTP <code> <local reason>`, never the body.
         """
         out: list[dict] = []
         page_token: str | None = None
-        while True:
+        for _ in range(LIST_SPACES_MAX_PAGES):
             params: dict = {"pageSize": 1000}
             if page_token:
                 params["pageToken"] = page_token
@@ -253,6 +257,7 @@ class ChatApiAdapter:
             page_token = data.get("nextPageToken")
             if not page_token:
                 return out
+        raise ChatApiError("Chat API list_spaces failed: more than 50 pages of spaces")
 
     def get_space(self, space: str) -> dict | None:
         """Look one space up; `None` when the app is not in it (403 or 404).

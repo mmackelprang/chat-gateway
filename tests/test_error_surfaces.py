@@ -613,7 +613,7 @@ def test_the_guard_above_actually_finds_the_construction_sites():
     for _, _, call in _construction_sites():
         per_class[call.func.id] = per_class.get(call.func.id, 0) + 1
     assert per_class == {
-        "ChatApiError": 9, "PubSubError": 1, "UnrecognizedEventError": 4,
+        "ChatApiError": 10, "PubSubError": 1, "UnrecognizedEventError": 4,
         "WebhookDeliveryError": 2,
     }
 

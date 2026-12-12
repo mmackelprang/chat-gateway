@@ -804,7 +804,7 @@ def test_disconnect_uses_the_atomic_endpoint():
     assert 'hrefFor("connections")' in fn
     for word in ("r.removed", "r.deleted", "r.kept"):
         assert word in fn, word
-    assert "its webhook URL is set in the gateway's process environment — remove it there" in fn
+    assert "\" set in the gateway's process environment — remove \"" in fn
     # the typed confirm grew an optional extra block (the checkbox), nothing else
     assert "extra" in _fn(js, "async function typedConfirm(")
     # reachable from the room row's menu, disabled for a locked app
@@ -832,3 +832,37 @@ def test_app_inspector_handles_stranded_alerts():
     assert "e.category === STRANDED" in _fn(js, "async function withInboundConfirm(")
     # the connect flow reuses the same dialog rather than forking it
     assert "strandedConfirm(" in _fn(js, "function connectFlow(") and js.count("tickConfirm(") == 2  # definition + strandedConfirm
+
+
+def test_disconnect_never_claims_to_delete_a_secret_it_keeps():
+    """Final review: only a managed secret is deleted with its identity. A URL
+    in the hand-written .env outlives it, and the dialog and notice say so."""
+    fn = _fn(_js(), "async function disconnectDialog(")
+    # the "also delete" label names a managed secret only for a managed source
+    assert 'state.identities[n].secret_source === "managed"' in fn
+    assert 'state.identities[n].secret_source === ".env"' in fn
+    assert "\"'s webhook URL stays\" : \"'s webhook URLs stay\"" in fn
+    assert "\" in the hand-written .env — remove \"" in fn and "\" there by hand.\"" in fn
+    assert "and the managed webhook secret" in fn and "andList(managed)" in fn
+    # the notice lists orphaned_env names beside kept, plural-correct
+    assert "r.orphaned_env" in fn
+    assert "(r.orphaned_env.length === 1 ? \"its value stays\" : \"their values stay\")" in fn
+    assert "(r.kept.length === 1 ? \"its webhook URL is\" : \"their webhook URLs are\")" in fn
+    assert "Kept: \" + r.kept.join(\", \") + \" — its webhook URL" not in fn
+    assert "sticky: r.kept.length > 0 || r.orphaned_env.length > 0" in fn
+
+
+def test_dead_man_check_count_is_plural_correct():
+    fn = _fn(_js(), "async function disconnectDialog(")
+    assert '" dead-man check" + (checks === 1 ? "" : "s")' in fn
+    assert '" dead-man checks;' not in fn
+
+
+def test_severities_save_repaints_only_if_the_page_did_not_move():
+    ed = _fn(_js(), "function connectionEditor(")
+    save = ed[ed.index('sevSave.addEventListener("click"'):]
+    save = save[:save.index("\n  });\n")]
+    assert "const at = routeKey(window.location.hash);" in save
+    assert save.index("const at = routeKey(window.location.hash);") < save.index("await putApp(")
+    assert "if (routeKey(window.location.hash) === at) rerender();" in save
+    assert 'routeFromHash().name === "connection"' not in save

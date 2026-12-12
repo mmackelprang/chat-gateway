@@ -79,10 +79,18 @@ class DisconnectIn(_Guarded):
 def register(router: APIRouter, ctx: _Ctx) -> None:
     registry = ctx.registry
 
+    def declined(status: int, message: str, category: str | None = None) -> AdminRefusal:
+        """A refusal of a READ (`/test`, `/verify`): the same answer shape as
+        `ctx.refuse`, but never counted on the store. `/healthz`'s
+        `admin.refused` and `last_write_error` describe registry writes, and a
+        too-soon test or a webhook identity sent to /verify is neither (hard
+        rule #5)."""
+        return AdminRefusal(status, message, category or category_for(status))
+
     def chat_app(method: str):
         adapter = ctx.adapters.get("app")
         if adapter is None or not hasattr(adapter, method):
-            raise ctx.refuse(503, NO_SERVICE_ACCOUNT, "refused: no chat app")
+            raise declined(503, NO_SERVICE_ACCOUNT, "refused: no chat app")
         return adapter
 
     @router.get("/api/rooms", dependencies=[Depends(ctx.require_admin)])
@@ -109,9 +117,9 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
             # Hard rule #4: the console sends only as an identity the app holds.
             identity = registry.identity_for(body.app_id, body.identity)
         except RegistryError as exc:
-            raise ctx.refuse(403, f"app {body.app_id!r} does not hold identity"
-                                  f"{_shown(body.identity)} (hard rule #4)",
-                             "refused: identity not held") from exc
+            raise declined(403, f"app {body.app_id!r} does not hold identity"
+                                f"{_shown(body.identity)} (hard rule #4)",
+                           "refused: identity not held") from exc
         if identity.mode == "app":
             adapter = chat_app("send")
         else:
@@ -120,8 +128,8 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                 raise HTTPException(503, f"no adapter for mode {identity.mode!r} on this "
                                          "deployment")
         if not ctx.limiter.allow(body.app_id, identity.name):
-            raise ctx.refuse(429, "a test for this app and identity was sent less than "
-                                  "10 seconds ago", "refused: test too soon")
+            raise declined(429, "a test for this app and identity was sent less than "
+                                "10 seconds ago", "refused: test too soon")
         text = console_test_text(body.app_id, datetime.now(timezone.utc))
         title = text.split("\n", 1)[0]
         status, detail = "delivered", ""
@@ -140,22 +148,21 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
         if ident is None:
             raise HTTPException(404, f"unknown identity{_shown(body.identity)}")
         if ident.mode != "app":
-            raise ctx.refuse(409, f"identity {ident.name!r} is a webhook; only a Chat Gateway "
-                                  "app identity can be verified",
-                             "refused: not a chat-app identity")
+            raise declined(409, f"identity {ident.name!r} is a webhook; only a Chat Gateway "
+                                "app identity can be verified",
+                           "refused: not a chat-app identity")
         # `get_space` puts the space into the URL path; the registry only checks
         # a `mode: app` space is non-empty. Names the identity, never the value.
         if not SPACE_RE.match(ident.space or ""):
-            raise ctx.refuse(409, f"identity {ident.name!r} has a space that is not of the "
-                                  "form spaces/<id> — fix it in the registry",
-                             "refused: bad space")
+            raise declined(409, f"identity {ident.name!r} has a space that is not of the "
+                                "form spaces/<id> — fix it in the registry",
+                           "refused: bad space")
         adapter = chat_app("get_space")
         try:
             found = adapter.get_space(ident.space)
         except Exception as exc:
             # A Google failure, not a console refusal: not counted on the store.
-            raise AdminRefusal(502, f"Google refused the check: {describe_exception(exc)}",
-                               category_for(502)) from exc
+            raise declined(502, f"Google refused the check: {describe_exception(exc)}") from exc
         if found is None:
             ctx.discovery.mark(ident.space, False)
             return {"in_room": False, "display_name": ""}
@@ -364,6 +371,7 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
         # `secrets` argument only after `mutate` returns, so which secrets go is
         # judged against the same registry as which identities go.
         secret_changes: dict[str, str | None] = {}
+        orphaned: list[str] = []
         out: dict[str, list[str]] = {}
         fields: list[str] = []
 
@@ -409,8 +417,16 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                 # identities; never pull it from under one that stays.
                 shared = any(i.webhook_url_env == env for i in reg.identities.values()
                              if i.name not in deleted)
-                if env and not shared and ctx.secrets.source_of(env) == "managed":
+                if not env or shared:
+                    continue
+                source = ctx.secrets.source_of(env)
+                if source == "managed":
                     secret_changes[env] = None
+                elif source != "unset":
+                    # Not the gateway's to delete (the hand-written .env): the
+                    # URL outlives its identity, so the answer names the
+                    # variable — never its value (hard rule #2).
+                    orphaned.append(env)
 
             # A narrowing write: neither guard can fire, and both run as in
             # every console write (hard rules #6, #7).
@@ -435,7 +451,8 @@ def register(router: APIRouter, ctx: _Ctx) -> None:
                 fields.append("routes")
             for n in deleted:
                 identities.pop(n, None)
-            out.update(removed=sorted(removed), deleted=sorted(deleted), kept=sorted(kept))
+            out.update(removed=sorted(removed), deleted=sorted(deleted), kept=sorted(kept),
+                       orphaned_env=sorted(set(orphaned)))
 
         ctx.run(mutate, secret_changes, sha=body.registry_sha256)
         # Names and ids only, never a value (hard rule #2).

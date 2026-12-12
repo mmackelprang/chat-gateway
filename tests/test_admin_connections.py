@@ -90,7 +90,8 @@ class FakeChatApp:
         return None
 
 
-def _build(tmp_path, monkeypatch, *, with_app=True, checks=0, process_env=frozenset()):
+def _build(tmp_path, monkeypatch, *, with_app=True, checks=0, process_env=frozenset(),
+           hand_env=frozenset()):
     monkeypatch.setenv("CHAT_GATEWAY_ADMIN_KEY", ADMIN)
     monkeypatch.setenv("ADM_K1", "cgk_tenant_one")
     monkeypatch.setenv("ADM_W1", "https://x.example/hook")
@@ -100,6 +101,7 @@ def _build(tmp_path, monkeypatch, *, with_app=True, checks=0, process_env=frozen
     secrets = ManagedSecrets(tmp_path / "state" / "managed.env",
                              process_env_names=frozenset({"CHAT_GATEWAY_ADMIN_KEY",
                                                           *process_env}),
+                             hand_env_names=frozenset(hand_env),
                              environ=os.environ)
     audit_path = tmp_path / "state" / "admin_audit.jsonl"
     wiring = AdminWiring(store=RegistryStore(p, holder, secrets), secrets=secrets,
@@ -295,7 +297,7 @@ def test_put_app_that_strands_dead_man_alerts_is_428(tmp_path, monkeypatch):
     assert r.status_code == 428, r.text
     out = r.json()
     assert out["category"] == "confirm: stranded alerts"
-    assert out["reasons"] == ["1 dead-man checks"]
+    assert out["reasons"] == ["1 dead-man check"]
     assert "alerts_undeliverable" in out["detail"]
     r2 = client.put("/admin/api/apps/a1", headers=AUTH,
                     json={**body, "confirm_stranded_alerts": True})
@@ -653,7 +655,7 @@ def test_disconnect_drops_grants_and_routes(tmp_path, monkeypatch):
                     delete_unheld_identities=False)
     assert r.status_code == 200, r.text
     assert r.json() == {"app_id": "a1", "space": "spaces/OLD1", "removed": ["i1"],
-                        "deleted": [], "kept": []}
+                        "deleted": [], "kept": [], "orphaned_env": []}
     reg = _reg(tmp_path)  # the written file loads
     assert reg.apps["a1"].identities == ["ia"]
     assert reg.apps["a1"].routes == {}
@@ -673,7 +675,7 @@ def test_disconnect_deletes_unheld_identity_and_managed_secret(tmp_path, monkeyp
     r = _disconnect(client, app_id="a1", space="spaces/HOOKSP", confirm_app_id="a1")
     assert r.status_code == 200, r.text
     assert r.json() == {"app_id": "a1", "space": "spaces/HOOKSP", "removed": ["a1-hooksp"],
-                        "deleted": ["a1-hooksp"], "kept": []}
+                        "deleted": ["a1-hooksp"], "kept": [], "orphaned_env": []}
     reg = _reg(tmp_path)
     assert "a1-hooksp" not in reg.identities
     assert reg.apps["a1"].identities == ["i1", "ia"]
@@ -704,7 +706,7 @@ def test_disconnect_keeps_identity_whose_secret_is_process_env(tmp_path, monkeyp
     r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1")
     assert r.status_code == 200, r.text
     assert r.json() == {"app_id": "a1", "space": "spaces/OLD1", "removed": ["i1"],
-                        "deleted": [], "kept": ["i1"]}
+                        "deleted": [], "kept": ["i1"], "orphaned_env": []}
     reg = _reg(tmp_path)
     assert "i1" in reg.identities  # kept, but no longer granted
     assert "i1" not in reg.apps["a1"].identities
@@ -727,7 +729,7 @@ def test_disconnect_strands_alerts_428_then_200(tmp_path, monkeypatch):
     r = _disconnect(client, **body)
     assert r.status_code == 428, r.text
     assert r.json()["category"] == "confirm: stranded alerts"
-    assert r.json()["reasons"] == ["1 dead-man checks"]
+    assert r.json()["reasons"] == ["1 dead-man check"]
     assert (tmp_path / "registry.yaml").read_bytes() == before
     r2 = _disconnect(client, **body, confirm_stranded_alerts=True)
     assert r2.status_code == 200, r2.text
@@ -746,8 +748,134 @@ def test_disconnect_two_identities_in_one_room_removes_both(tmp_path, monkeypatc
     r = _disconnect(client, app_id="a1", space="spaces/ROOMA", confirm_app_id="a1")
     assert r.status_code == 200, r.text
     assert r.json() == {"app_id": "a1", "space": "spaces/ROOMA", "removed": ["ia", "ia2"],
-                        "deleted": ["ia", "ia2"], "kept": []}
+                        "deleted": ["ia", "ia2"], "kept": [], "orphaned_env": []}
     reg = _reg(tmp_path)
     assert reg.apps["a1"].identities == ["i1"]
     assert reg.apps["a1"].routes == {"default": "i1"}
     assert "ia" not in reg.identities and "ia2" not in reg.identities
+
+
+# -- final review fixes ----------------------------------------------------------
+def _admin_health(client):
+    h = client.get("/healthz").json()["admin"]
+    return h["refused"], h["last_write_error"]
+
+
+def test_test_and_verify_refusals_do_not_move_healthz(tmp_path, monkeypatch):
+    """Rule #5: /test and /verify are not writes, so a refusal there must not
+    count on the store or become `last_write_error`."""
+    client, *_ = _build(tmp_path, monkeypatch)
+    before = _admin_health(client)
+    body = {"app_id": "a1", "identity": "ia"}
+    assert client.post("/admin/api/test", headers=AUTH, json=body).status_code == 200
+    assert client.post("/admin/api/test", headers=AUTH, json=body).status_code == 429
+    assert client.post("/admin/api/test", headers=AUTH,
+                       json={"app_id": "a1", "identity": "il"}).status_code == 403
+    assert client.post("/admin/api/test", headers=AUTH,
+                       json={"app_id": "nope", "identity": "ia"}).status_code == 404
+    assert client.post("/admin/api/verify", headers=AUTH,
+                       json={"identity": "i1"}).status_code == 409
+    assert client.post("/admin/api/verify", headers=AUTH,
+                       json={"identity": "ibad"}).status_code == 409
+    assert _admin_health(client) == before
+
+
+def test_test_and_verify_503_without_app_does_not_move_healthz(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, with_app=False)
+    before = _admin_health(client)
+    assert client.post("/admin/api/test", headers=AUTH,
+                       json={"app_id": "a1", "identity": "ia"}).status_code == 503
+    assert client.post("/admin/api/verify", headers=AUTH,
+                       json={"identity": "ia"}).status_code == 503
+    assert _admin_health(client) == before
+
+
+def test_connect_refusal_still_counts_on_healthz(gw):
+    client, *_ = gw
+    refused, _ = _admin_health(client)
+    r = _connect(client, app_id="a1", sender="app", space="spaces/ROOMA", severities=["alert"])
+    assert r.status_code == 409
+    assert _admin_health(client) == (refused + 1, "refused: already connected")
+
+
+def test_disconnect_reports_a_hand_env_url_as_orphaned(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, hand_env={"ADM_W1"})
+    r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"app_id": "a1", "space": "spaces/OLD1", "removed": ["i1"],
+                        "deleted": ["i1"], "kept": [], "orphaned_env": ["ADM_W1"]}
+    assert "x.example" not in r.text  # names only, never the value
+
+
+def test_disconnect_orphaned_env_skips_a_variable_another_identity_uses(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch, hand_env={"ADM_W1"})
+    _hand_edit(client, tmp_path, "  i1b:\n    display: d1b\n    webhook_url_env: ADM_W1\n"
+                                 "    space: spaces/OTHER\n")
+    r = _disconnect(client, app_id="a1", space="spaces/OLD1", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json()["deleted"] == ["i1"] and r.json()["orphaned_env"] == []
+
+
+def test_disconnect_managed_secret_is_not_orphaned(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    assert _connect(client, app_id="a1", sender="webhook", webhook_url=HOOK, display="d",
+                    severities=["alert"]).status_code == 201
+    r = _disconnect(client, app_id="a1", space="spaces/HOOKSP", confirm_app_id="a1")
+    assert r.status_code == 200, r.text
+    assert r.json()["orphaned_env"] == []
+
+
+def test_disconnect_is_atomic(tmp_path, monkeypatch):
+    client, *_ = _build(tmp_path, monkeypatch)
+    assert _connect(client, app_id="a1", sender="webhook", webhook_url=HOOK, display="d",
+                    severities=["alert"]).status_code == 201
+    reg_path = tmp_path / "registry.yaml"
+    before, managed_before = reg_path.read_bytes(), _managed(tmp_path)
+    ran = []
+
+    def boom(self):
+        ran.append(True)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(RegistryStore, "_backup", boom)
+    r = _disconnect(client, app_id="a1", space="spaces/HOOKSP", confirm_app_id="a1")
+    assert r.status_code == 500, r.text
+    assert ran == [True]
+    assert "KEYSECRET123" not in r.text
+    assert reg_path.read_bytes() == before
+    assert _managed(tmp_path) == managed_before
+    assert os.environ["GOOGLE_CHAT_WEBHOOK_URL__A1_HOOKSP"] == HOOK
+    state = client.get("/admin/api/state", headers=AUTH).json()
+    assert "a1-hooksp" in state["apps"]["a1"]["identities"]
+
+
+def test_rooms_checked_at_is_iso_utc(gw):
+    client, *_ = gw
+    from datetime import datetime
+    stamp = client.get("/admin/api/rooms", headers=AUTH).json()["checked_at"]
+    parsed = datetime.fromisoformat(stamp)
+    assert parsed.utcoffset().total_seconds() == 0
+
+
+NEW_ROUTES = [
+    ("GET", "/admin/api/rooms", None),
+    ("POST", "/admin/api/test", {"app_id": "a1", "identity": "ia"}),
+    ("POST", "/admin/api/verify", {"identity": "ia"}),
+    ("POST", "/admin/api/connect", {"app_id": "a1", "sender": "app", "space": "spaces/NEW1"}),
+    ("POST", "/admin/api/disconnect", {"app_id": "a1", "space": "spaces/OLD1",
+                                       "confirm_app_id": "a1"}),
+]
+
+
+@pytest.mark.parametrize("method,path,body", NEW_ROUTES)
+def test_new_routes_need_the_key_and_refuse_a_foreign_origin(tmp_path, monkeypatch,
+                                                             method, path, body):
+    client, chat, webhook, _ = _build(tmp_path, monkeypatch)
+    before = (tmp_path / "registry.yaml").read_bytes()
+    kw = {"json": body} if body is not None else {}
+    assert client.request(method, path, **kw).status_code == 401
+    r = client.request(method, path, headers={**AUTH, "Origin": "http://evil.example"}, **kw)
+    assert r.status_code == 403
+    assert client.get("/healthz").json()["admin"]["cross_origin_refused"] == 1
+    assert chat.sent == [] and webhook.sent == [] and chat.get_calls == []
+    assert (tmp_path / "registry.yaml").read_bytes() == before
