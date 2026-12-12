@@ -1713,6 +1713,49 @@ chat-gateway:local`, then `sudo midclt call -j app.redeploy chat-gateway`. Apps
 sending `route` or `link` would then have those fields ignored, not refused, and
 a `route: alert` all-clear would land in the `info` space.
 
+### Run 2026-12-12 — CG-93, connections home and connect-a-room
+
+An upgrade with no compose change, so a plain `app.redeploy`. Times are UTC;
+the run straddled midnight UTC (evening of 2026-12-11 New York).
+
+| Step | Result |
+|---|---|
+| preflight | `/healthz` `ok`, `reasons: []`; running image `b21ce81f…` (the 2026-12-11 run's), `StartedAt 2026-12-11T14:56:09Z`, `RestartCount: 0`; source on box `f1f4c6b` |
+| field-presence baseline | `/openapi.json` paths: **no `/admin/api/rooms`, no `/admin/api/connect`** (`/admin/api/apps` present) |
+| source `f1f4c6b` → **`3806cac`** | `sudo git fetch` + `sudo git checkout` |
+| rollback point | **`chat-gateway:rollback-20261212`** = `b21ce81fc3b0`, tagged by image id before the build and read back from the image list |
+| `docker build -t chat-gateway:local .` | build exit 0; **`sha256:9d913863ff0c47cbb6a54a6163d94188fa0bed06e64b337d866f5c1ab156a8e6`** |
+| image probed, `--network none` | box registry (`:ro`) loads: 6 apps, `inbound_defaulted: []`; `chat_gateway.admin_connections` and `connections.RoomDiscovery` import |
+| `sudo midclt call -j app.redeploy chat-gateway` | 100 %, `state: RUNNING`; port `<LAN-IP>:8085:8085` and mounts unchanged |
+| container after | `running`, `RestartCount: 0`, `StartedAt 2026-12-12T01:50:54Z`, image `9d913863…` |
+
+**Verified on the box:** `/healthz` `ok`, `reasons: []`. The only log line
+matching `error|traceback|warning` is CG-91's expected open-mode admin warning.
+**`/openapi.json` lists all five new routes** (`/admin/api/rooms`, `test`,
+`verify`, `connect`, `disconnect`), which is the field-presence proof of the
+new image.
+
+**First live `spaces.list`:** `GET /admin/api/rooms?refresh=1` →
+`available: true`, `ok: true`, no error, `checked_at 2026-12-12T01:52:17Z`, **six
+rooms**: Ai Trader Reports, Rotary Phone, JobHunt, Ai Trader, FamilyWorkspace,
+PM Trader — no DMs. So the Chat Gateway app is **already a member of
+FamilyWorkspace**; the manual Google Chat step for that room is done. ⚠ **This
+is one success-path round trip, single page, and it moves no ledger flag by
+itself.** Not exercised: pagination, the DM filter on a listing that contains a
+DM, non-200 and transport errors. `get_space()` has **not** been called live yet,
+so the 403-versus-404 question for a room the app is not in is still open
+(CLAUDE.md verification ledger). Clearing or narrowing either row needs the
+user's sign-off (hard rule #3).
+
+**What this run did NOT do:** no connection was made, no message was sent, no
+registry or compose change, `capture.sh` not re-run. The restart spent the
+uptime since 2026-12-11T14:56Z.
+
+**Rollback, if needed:** `sudo docker tag chat-gateway:rollback-20261212
+chat-gateway:local`, then `sudo midclt call -j app.redeploy chat-gateway`. The
+registry and `managed.env` keep whatever the console wrote meanwhile; the older
+image loads both.
+
 ---
 
 ## §11 · Observation — the CG-59 soak

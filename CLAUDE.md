@@ -324,7 +324,7 @@ different machines, not a delta.
   | **`pubsub.pull()`'s `_undecodable` branches** | malformed-payload handling. Nothing on the live subscription was malformed, so both stay reasoned-about. |
   | **`SubscriberLoop`'s long-run thread behaviour** | not a branch at all — no multi-hour live run has happened. |
   | **whether `messageReplyOption` is required at all** (webhook threading) | not a branch either — an unisolated *variable*. All three live threading variants included it, so "either `threadKey` location suffices" is only proven *given* it is present. The fourth variant was never run. |
-  | **`ChatApiAdapter.list_spaces()`** (CG-93) | **every** branch — success, `nextPageToken` pagination and its 50-page cap, the DM / `spaceType` filter, non-200, transport error. Never called against Google; written from the `spaces.list` docs and exercised only against a fake transport. |
+  | **`ChatApiAdapter.list_spaces()`** (CG-93) | **every** branch — success, `nextPageToken` pagination and its 50-page cap, the DM / `spaceType` filter, non-200, transport error. ⚠ **One live call, 2026-12-12 (`docs/deploy/nas.md` §10): success, single page, six rooms, no DM in the listing** — so pagination, the cap, the DM filter and both error branches are still unexercised. Recorded, not cleared; the flag stays. |
   | **`ChatApiAdapter.get_space()`** (CG-93) | **every** branch — including whether Google answers **403 or 404** for a room the app is not in, which is what the console's "not in room" reading rests on (both are read that way today). Never called against Google. |
 
   **Scope of this table: every surface where behaviour against Google is not
@@ -827,8 +827,10 @@ different machines, not a delta.
   `/admin/api/`: `rooms`, `test`, `verify`, `connect`, `disconnect`. Design,
   decisions and the flow have ONE home:
   `docs/superpowers/specs/2026-12-11-admin-connections-design.md`. ⚠
-  **`ChatApiAdapter.list_spaces` and `get_space` are LIVE-UNVERIFIED** — never
-  run against Google; the first FamilyWorkspace connection is their first live
-  round trip. No hard rule changed and no ledger flag moved. Merged is not in
-  effect: the box rollout is an operator action (`docs/deploy/nas.md` §6, the
-  CG-90 subsection), and it is **not on the box yet**.
+  **`ChatApiAdapter.list_spaces` and `get_space` are LIVE-UNVERIFIED.**
+  `list_spaces` has made one live success-path call (single page, 2026-12-12);
+  `get_space` has never been called live. The verification ledger above is their
+  one home. No hard rule changed and no ledger flag moved. Operator notes:
+  `docs/deploy/nas.md` §6, the CG-90 subsection. ✅ **On the box since
+  2026-12-12** — the record has one home, `docs/deploy/nas.md` §10, *Run
+  2026-12-12*.
